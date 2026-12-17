@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-import matplotlib
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 
@@ -477,12 +476,6 @@ class LangmuirPlotter:
                 fontfamily="monospace", color="#003366", linespacing=1.6)
         ax.text(0.53, 0.95, rechts, transform=ax.transAxes, fontsize=9.5, va="top",
                 fontfamily="monospace", color="#333333", linespacing=1.6)
-
-    # ── Rückwärtskompatible Alias-Namen (alte GUI/Tests) ────────────────────
-    def _panel_iv(self, ax):          self.draw_iv(ax)
-    def _panel_ln_ie(self, ax):       self.draw_ln_ie(ax)
-    def _panel_didv(self, ax):        self.draw_r_diff(ax)
-    def _panel_plasmadichte(self, ax): self.draw_plasmadichte(ax)
 
 
 # ====================================================================== #

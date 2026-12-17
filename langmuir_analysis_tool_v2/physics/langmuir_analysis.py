@@ -47,7 +47,7 @@ import warnings
 import numpy as np
 from scipy.signal import savgol_filter, butter, filtfilt  # type: ignore
 from scipy.ndimage import gaussian_filter1d, median_filter, uniform_filter1d  # type: ignore
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional, Tuple
 
 # Gültige Filterbezeichnungen – wird auch von der GUI importiert

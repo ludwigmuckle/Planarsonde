@@ -27,8 +27,6 @@ Funktionen
 
 from __future__ import annotations
 
-import os
-import sys
 import csv as _csv
 import warnings
 import traceback
@@ -47,7 +45,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.widgets import SpanSelector
 
 # Eigene Module
-from utils.csv_loader import csv_laden, FormatFehler, SWEEP_RICHTUNGEN
+from utils.csv_loader import csv_laden, FormatFehler
 from physics.langmuir_analysis import (
     LangmuirAnalyzer, LangmuirResults, AnalysisError, FILTER_METHODS, DERIV_METHODS,
     berechne_plasmadichte, IONENMASSEN, PlasmadichteErgebnis,
@@ -55,7 +53,7 @@ from physics.langmuir_analysis import (
 )
 from visualization.plotter import (
     LangmuirPlotter, stromdichte_plot, vergleichs_plot, zeichne_rohansicht,
-    ORIGIN_MODI, ORIGIN_Y_MODI,
+    ORIGIN_Y_MODI,
 )
 
 
@@ -240,10 +238,18 @@ class AnalyseGUI(tk.Tk):
             _tooltip(e, tooltip)
         return var
 
+    def _tab_intro(self, tab, text: str) -> None:
+        """Kurze Zweckbeschreibung oben im Tab (damit klar ist, wofür er dient)."""
+        ttk.Label(tab, text=text, font=("", 8, "italic"), foreground="#777",
+                  wraplength=315, justify=tk.LEFT).pack(anchor="w", padx=8, pady=(6, 0))
+        ttk.Separator(tab, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=8, pady=(4, 0))
+
     # ── Tab 1: Dateien ──────────────────────────────────────────────────
     def _tab_dateien(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb)
         nb.add(tab, text="Dateien")
+        self._tab_intro(tab, "Schritt 1: CSV-Rohdaten laden und festlegen, "
+                             "welcher Stromkanal und welche Sweep-Richtung ausgewertet werden.")
 
         ttk.Label(tab, text="Geladene Dateien", font=("", 9, "bold")).pack(
             anchor="w", padx=8, pady=(8, 2))
@@ -308,6 +314,9 @@ class AnalyseGUI(tk.Tk):
     def _tab_analyse(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb)
         nb.add(tab, text="Analyse")
+        self._tab_intro(tab, "Schritt 2: Filter, Ableitungs-Methode und Fit-Bereiche "
+                             "wählen, dann »Analyse starten«. Das bestimmt V_fl, V_p, T_e "
+                             "und die Sättigungsströme.")
 
         ttk.Label(tab, text="Filter & Ableitung", font=("", 9, "bold")).pack(
             anchor="w", padx=8, pady=(8, 2))
@@ -380,6 +389,9 @@ class AnalyseGUI(tk.Tk):
     def _tab_korrektur(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb)
         nb.add(tab, text="Korrektur")
+        self._tab_intro(tab, "Optional: Strom-Rohdaten vor der Analyse bereinigen "
+                             "(Offset, Leckwiderstand, Leermessung) und Resampling. "
+                             "Gilt für die nächste Analyse.")
 
         ttk.Label(tab, text="Strom-Korrektur", font=("", 9, "bold")).pack(
             anchor="w", padx=8, pady=(8, 2))
@@ -422,6 +434,8 @@ class AnalyseGUI(tk.Tk):
     def _tab_vergleich(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb)
         nb.add(tab, text="Vergleich")
+        self._tab_intro(tab, "Mehrere geladene Dateien gemeinsam darstellen: "
+                             "I(V)-Überlagerung und Stromdichte J(V) (jeweils neues Fenster).")
 
         ttk.Label(tab, text="Alle geladenen Dateien vergleichen",
                   font=("", 9, "bold")).pack(anchor="w", padx=8, pady=(8, 4))
@@ -464,6 +478,8 @@ class AnalyseGUI(tk.Tk):
     def _tab_plasma(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb)
         nb.add(tab, text="Plasma")
+        self._tab_intro(tab, "Schritt 3 (optional): Plasmadichte nₑ nach Bohm aus "
+                             "Sondenfläche, Gas und Analyseergebnis. Fläche wird pro Datei gespeichert.")
 
         ttk.Label(tab, text="Plasmadichte  nₑ  (Bohm-Kriterium)",
                   font=("", 10, "bold")).pack(anchor="w", padx=8, pady=(8, 4))
@@ -515,6 +531,8 @@ class AnalyseGUI(tk.Tk):
     def _tab_export(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb)
         nb.add(tab, text="Export")
+        self._tab_intro(tab, "Ergebnisse sichern: Plots als Bild sowie Ergebnis-, "
+                             "Kurvendaten- und Batch-Master-CSV in den Ausgabe-Ordner.")
 
         ttk.Label(tab, text="Ausgabe-Ordner:", font=("", 9)).pack(anchor="w", padx=8, pady=(8, 2))
         f_ordner = ttk.Frame(tab)
@@ -1235,7 +1253,9 @@ class AnalyseGUI(tk.Tk):
         try:
             zeichne_rohansicht(
                 ax, ds.V, ds.I, y_modus=self._origin_ymodus_var.get(),
-                deriv_window=(dwin if glatt else None), xlim=xlim, ylim=ylim)
+                deriv_window=(dwin if glatt else None),
+                robust_y=bool(self._origin_robust_var.get()),
+                xlim=xlim, ylim=ylim)
             self._span_origin = self._span_anhaengen(ax)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -1269,6 +1289,7 @@ class AnalyseGUI(tk.Tk):
                 plotter.draw_origin_kombi(
                     ax, modus=modus, y_modus=self._origin_ymodus_var.get(),
                     deriv_window=dwin, overlay_ungefiltert=self._origin_overlay_var.get(),
+                    robust_y=bool(self._origin_robust_var.get()),
                     xlim=xlim, ylim=ylim)
                 self._span_origin = self._span_anhaengen(ax)
             elif name == "iv":
