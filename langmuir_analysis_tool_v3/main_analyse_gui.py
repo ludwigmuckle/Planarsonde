@@ -1,8 +1,8 @@
 """
 Langmuir-Analyse-Tool — Standalone GUI
 =======================================
-Analysiert bereits gemessene CSV-Rohdaten.
-Reines Offline-Tool — KEIN Messteil, KEINE Hardware-Steuerung.
+Analysiert gemessene CSV-Rohdaten (reine Hin-Sweeps) planarer Langmuirsonden
+(Einfache Sonde & Guardring). KEIN Messteil, KEINE Hardware-Steuerung.
 
 Start:  python main_analyse_gui.py
 
@@ -15,7 +15,7 @@ Unterstützte CSV-Formate
 
 Funktionen
   • Einzelne Datei oder mehrere Dateien laden (Vergleichs-Plot)
-  • Hin-/Rück-Sweep (Hysterese) wählbar, doppelte V-Werte werden gemittelt
+  • Reine Hin-Sweeps; doppelte V-Werte werden gemittelt
   • Strom-Korrektur: Offset, Leckwiderstand, Leermessung
   • Filter: savgol / gaussian / moving / median / butterworth / spike_savgol / none
   • Origin-Kombiansicht: I(V), dI/dV, d²I/dV² (gefiltert/ungefiltert, ROI-Auswahl)
@@ -156,7 +156,7 @@ class AnalyseGUI(tk.Tk):
 
     def __init__(self) -> None:
         super().__init__()
-        self.title("Langmuir-Analyse-Tool  (Offline)")
+        self.title("Langmuir-Analyse-Tool")
         self.geometry("1420x880")
         self.minsize(1000, 640)
         self.configure(bg="#f0f0f0")
@@ -250,7 +250,7 @@ class AnalyseGUI(tk.Tk):
         tab = ttk.Frame(nb)
         nb.add(tab, text="Dateien")
         self._tab_intro(tab, "Schritt 1: CSV-Rohdaten laden und festlegen, "
-                             "welcher Stromkanal und welche Sweep-Richtung ausgewertet werden.")
+                             "welcher Stromkanal (SMU oder Keithley/Guardring) ausgewertet wird.")
 
         ttk.Label(tab, text="Geladene Dateien", font=("", 9, "bold")).pack(
             anchor="w", padx=8, pady=(8, 2))
@@ -289,20 +289,6 @@ class AnalyseGUI(tk.Tk):
                  "SMU: nutzt Strom_SMU_A (Modus 1 — einfache Sonde)\n"
                  "Keithley: nutzt Strom_Ist_A (Modus 2 — Guardring)")
 
-        # Sweep-Richtung (Hysterese)
-        richtung_rahmen = ttk.LabelFrame(tab, text="Sweep-Richtung (beim Laden)")
-        richtung_rahmen.pack(fill=tk.X, padx=8, pady=6)
-        self._sweep_richtung_var = tk.StringVar(value="alle")
-        for wert, text in [("alle", "Alle (Hin+Rück gemittelt)"),
-                           ("hin", "Nur Hin-Sweep"),
-                           ("rueck", "Nur Rück-Sweep")]:
-            ttk.Radiobutton(richtung_rahmen, text=text, variable=self._sweep_richtung_var,
-                            value=wert).pack(anchor="w", padx=12)
-        _tooltip(richtung_rahmen,
-                 "Bei Hysterese (Hin- und Rück-Sweep) wählbar.\n"
-                 "Doppelte Spannungswerte werden automatisch gemittelt.\n"
-                 "Änderung wirkt beim nächsten Laden.")
-
         ttk.Separator(tab, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=8, pady=6)
         ttk.Label(tab, text="Aktive Datei — Info:", font=("", 9, "bold")).pack(
             anchor="w", padx=8, pady=(0, 2))
@@ -319,38 +305,36 @@ class AnalyseGUI(tk.Tk):
                              "wählen, dann »Analyse starten«. Das bestimmt V_fl, V_p, T_e "
                              "und die Sättigungsströme.")
 
-        ttk.Label(tab, text="Filter & Ableitung", font=("", 9, "bold")).pack(
+        ttk.Label(tab, text="Glättung & Ableitung", font=("", 9, "bold")).pack(
             anchor="w", padx=8, pady=(8, 2))
-
-        f_filter = ttk.Frame(tab)
-        f_filter.pack(fill=tk.X, padx=8, pady=3)
-        ttk.Label(f_filter, text="Filtermethode:", width=20, anchor="w").pack(side=tk.LEFT)
-        self._filter_var = tk.StringVar(value="savgol")
-        cb = ttk.Combobox(f_filter, textvariable=self._filter_var,
-                          values=list(FILTER_METHODS), state="readonly", width=14)
-        cb.pack(side=tk.LEFT)
-        _tooltip(cb, "savgol = Standard (bewahrt Kurvenform)\n"
-                     "none = Rohdaten ungefiltert\n"
-                     "spike_savgol = für verrauschte Labordaten")
-
-        self._filter_fenster_var = self._eingabezeile(tab, "Filterfenster:", "21",
-            "Ungerade Zahl, z. B. 21\nGrößer = stärker geglättet")
-        self._filter_poly_var = self._eingabezeile(tab, "SavGol Polyordnung:", "3",
-            "Polynomgrad für Savitzky-Golay (Standard: 3)")
 
         f_deriv = ttk.Frame(tab)
         f_deriv.pack(fill=tk.X, padx=8, pady=3)
         ttk.Label(f_deriv, text="Ableitungs-Methode:", width=20, anchor="w").pack(side=tk.LEFT)
-        self._deriv_var = tk.StringVar(value="gradient")
-        ttk.Combobox(f_deriv, textvariable=self._deriv_var,
-                     values=list(DERIV_METHODS), state="readonly", width=14).pack(side=tk.LEFT)
+        self._deriv_var = tk.StringVar(value="savgol")
+        cb_d = ttk.Combobox(f_deriv, textvariable=self._deriv_var,
+                            values=list(DERIV_METHODS), state="readonly", width=14)
+        cb_d.pack(side=tk.LEFT)
+        _tooltip(cb_d, "savgol (Standard): Ableitung direkt auf Rohdaten (deriv=1/2),\n"
+                       "keine Doppelglättung, rauscharm.\n"
+                       "gradient: einfache Differenz (rauschanfällig).")
 
-        self._noise_var = self._eingabezeile(tab, "Rauschgrenze (A):", "1e-8",
-            "Minimaler Elektronenstrom für den ln(I_e)-Fit.\n"
-            "Standard 1e-8 A passt für µA–mA-Sonden (Keithley/SMU am Plume-Rand).\n"
-            "Theoretische SMU-Grenze wäre 1e-14 (10 fA).")
+        self._winvolt_var = self._eingabezeile(tab, "Fensterbreite (V):", "0,40",
+            "Spannungsadaptives SavGol-Fenster in Volt (Standard 0,40 V).\n"
+            "Wird intern auf die Schrittweite dV umgerechnet.")
+        self._filter_poly_var = self._eingabezeile(tab, "SavGol Polyordnung:", "3",
+            "Polynomgrad für Savitzky-Golay (Standard: 3)")
 
-        ttk.Separator(tab, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=8, pady=6)
+        f_filter = ttk.Frame(tab)
+        f_filter.pack(fill=tk.X, padx=8, pady=3)
+        ttk.Label(f_filter, text="Darstellungs-Filter:", width=20, anchor="w").pack(side=tk.LEFT)
+        self._filter_var = tk.StringVar(value="none")
+        cb = ttk.Combobox(f_filter, textvariable=self._filter_var,
+                          values=list(FILTER_METHODS), state="readonly", width=14)
+        cb.pack(side=tk.LEFT)
+        _tooltip(cb, "Nur für die ANZEIGE der geglätteten Kurve (nicht für die Fits!).\n"
+                     "none (Standard) = Rohdaten. Fits & Ableitungen laufen immer\n"
+                     "auf den Rohdaten (kein Vorglätten → kein V_fl-Versatz).")
         ttk.Label(tab, text="Ionensättigungs-Fit Bereich (V)",
                   font=("", 9, "bold")).pack(anchor="w", padx=8, pady=(0, 2))
         self._ion_auto_var = tk.BooleanVar(value=True)
@@ -817,7 +801,7 @@ class AnalyseGUI(tk.Tk):
 
     def _log_header(self) -> None:
         self._log("=" * 55 + "\n", _TAG_KOPF)
-        self._log("  Langmuir-Analyse-Tool  (reines Offline-Tool)\n", _TAG_KOPF)
+        self._log("  Langmuir-Analyse-Tool\n", _TAG_KOPF)
         self._log("=" * 55 + "\n", _TAG_KOPF)
         self._log("Dateien laden → Analyse starten\n", _TAG_INFO)
 
@@ -832,7 +816,6 @@ class AnalyseGUI(tk.Tk):
         if not pfade:
             return
         strom_quelle = self._strom_quelle_var.get()
-        richtung     = self._sweep_richtung_var.get()
 
         for pfad_str in pfade:
             pfad = Path(pfad_str)
@@ -840,16 +823,13 @@ class AnalyseGUI(tk.Tk):
                 self._log(f"[SKIP] Bereits geladen: {pfad.name}\n", _TAG_WARN)
                 continue
             try:
-                V, I, meta = csv_laden(pfad, strom_quelle=strom_quelle,
-                                       sweep_richtung=richtung)
+                V, I, meta = csv_laden(pfad, strom_quelle=strom_quelle)
                 ds = Datensatz(pfad, V, I, meta, meta["strom_quelle"])
                 self._datensaetze.append(ds)
                 self._datei_liste.insert(tk.END, pfad.name)
-                hyst = "  Hysterese" if meta.get("hysterese") else ""
                 self._log(
                     f"[OK] {pfad.name}  ({meta['n_punkte']} Punkte, "
-                    f"Format: {meta['format']}, Strom: {meta['strom_quelle']}, "
-                    f"Richtung: {meta['sweep_richtung']}{hyst})\n", _TAG_OK)
+                    f"Format: {meta['format']}, Strom: {meta['strom_quelle']})\n", _TAG_OK)
             except (FormatFehler, FileNotFoundError) as e:
                 self._log(f"[FEHLER] {pfad.name}: {e}\n", _TAG_ERR)
             except Exception as e:
@@ -874,12 +854,10 @@ class AnalyseGUI(tk.Tk):
         info = (
             f"Datei:  {ds.pfad.name}\n"
             f"Punkte: {ds.meta['n_punkte']}"
-            + (f"  ({verworfen} verworfen)" if verworfen > 0 else "")
+            + (f"  ({verworfen} gemittelt/verworfen)" if verworfen > 0 else "")
             + f"\nFormat: {ds.meta['format']}\n"
             f"Modus:  {ds.meta.get('modus', '?')}\n"
-            f"Sweep:  {ds.meta.get('sweep_richtung', '?')}"
-            + ("  (Hysterese)" if ds.meta.get("hysterese") else "")
-            + f"\nStrom:  {ds.strom_quelle}\n"
+            f"Strom:  {ds.strom_quelle}\n"
             f"V: [{ds.V.min():.2f} … {ds.V.max():.2f}] V")
         self._meta_var.set(info)
 
@@ -956,8 +934,7 @@ class AnalyseGUI(tk.Tk):
         if not pfad:
             return
         try:
-            V, I, meta = csv_laden(pfad, strom_quelle=self._strom_quelle_var.get(),
-                                   sweep_richtung=self._sweep_richtung_var.get())
+            V, I, meta = csv_laden(pfad, strom_quelle=self._strom_quelle_var.get())
             self._leer_V, self._leer_I = V, I
             self._leer_info_var.set(f"Leermessung: {Path(pfad).name}  ({len(V)} Punkte)")
             self._log(f"[Korrektur] Leermessung geladen: {Path(pfad).name}\n", _TAG_OK)
@@ -1070,10 +1047,9 @@ class AnalyseGUI(tk.Tk):
         try:
             p = {
                 "filter_methode": self._filter_var.get(),
-                "fenster":        int(_zahl(self._filter_fenster_var.get())),
+                "win_volt":       _zahl(self._winvolt_var.get(), 0.40),
                 "poly":           int(_zahl(self._filter_poly_var.get())),
                 "deriv":          self._deriv_var.get(),
-                "noise":          _zahl(self._noise_var.get(), 1e-8),
                 "i_offset":       _zahl(self._offset_var.get(), 0.0),
                 "resample":       bool(self._resample_var.get()),
             }
@@ -1162,11 +1138,11 @@ class AnalyseGUI(tk.Tk):
                 warnings.simplefilter("always")
                 az = LangmuirAnalyzer(
                     ds.V, ds.I,
-                    savgol_window=p["fenster"], savgol_polyorder=p["poly"],
+                    win_volt=p["win_volt"], savgol_polyorder=p["poly"],
                     ion_fit_range=p["ion_range"],
                     filter_method=p["filter_methode"],
                     te_fit_range=p["te_range"], deriv_method=p["deriv"],
-                    noise_floor=p["noise"], i_offset=p["i_offset"], r_leak=p["r_leak"],
+                    i_offset=p["i_offset"], r_leak=p["r_leak"],
                     leer_V=self._leer_V, leer_I=self._leer_I, resample=p["resample"])
                 ergebnisse = az.analyze()
             # Gefangene Warnungen ins Protokoll
@@ -1176,13 +1152,19 @@ class AnalyseGUI(tk.Tk):
             ds.analyzer = az
             ds.results  = ergebnisse
 
-            # Plausibilitätsprüfung — warnt nur, verändert nichts
+            # Analyse-Flags ins Protokoll
+            if ergebnisse.flags:
+                self._log(f"[FLAGS] {ds.pfad.name}: {ergebnisse.flags_text()}\n", _TAG_WARN)
+            # Zusätzliche Plausibilitätsprüfung (physikalische Sanity-Checks)
             ds.plausi = plausibilitaet_pruefen(ergebnisse)
             for h in ds.plausi:
                 self._log(f"[PLAUSIBILITÄT] {ds.pfad.name}: {h}\n", _TAG_WARN)
 
+            # Bei Leermessung keine Plasmadichte berechnen
+            if ergebnisse.leermessung:
+                ds.plasma_ergebnis = None
             # Falls Fläche+Gas bekannt → Plasmadichte automatisch neu berechnen
-            if ds.flaeche_mm2 is not None:
+            elif ds.flaeche_mm2 is not None:
                 try:
                     ds.plasma_ergebnis = berechne_plasmadichte(
                         ergebnisse, A_mm2=ds.flaeche_mm2, gas=ds.gas,
@@ -1200,8 +1182,8 @@ class AnalyseGUI(tk.Tk):
     def _analyse_thread(self, idx: int, p: dict, teil_von_batch: bool) -> None:
         ds = self._datensaetze[idx]
         self._log(f"\n[Analyse] {ds.pfad.name}\n", _TAG_KOPF)
-        self._log(f"  Filter: {p['filter_methode']}  Fenster: {p['fenster']}  "
-                  f"Ableitung: {p['deriv']}\n", _TAG_INFO)
+        self._log(f"  Ableitung: {p['deriv']}  Fenster: {p['win_volt']:.2f} V  "
+                  f"Darstellungs-Filter: {p['filter_methode']}\n", _TAG_INFO)
         try:
             erfolg = self._eine_analyse(ds, p)
             if erfolg:
@@ -1534,10 +1516,27 @@ class AnalyseGUI(tk.Tk):
                                                    "V",    "T_e-Fit untere Grenze"),
             ("te_fit_bis_V",    r.te_fit_bereich[1] if r.te_fit_bereich else float("nan"),
                                                    "V",    "T_e-Fit obere Grenze"),
-            ("filter_methode",  az.filter_method,  "",     "verwendeter Filter"),
-            ("filter_fenster",  az.savgol_window,  "",     "Filterfenster"),
+            ("filter_methode",  az.filter_method,  "",     "Darstellungs-Filter"),
+            ("fenster_V",       az.win_volt,       "V",    "SavGol-Fensterbreite"),
+            ("fenster_pts",     az.savgol_window,  "",     "SavGol-Fenster (Punkte)"),
             ("deriv_methode",   az.deriv_method,   "",     "Ableitungs-Methode"),
+            ("R_diff_min_Ohm",  r.R_diff_min,      "Ohm",  "min. diff. Widerstand (V_p)"),
+            ("R_diff_vfl_Ohm",  r.R_diff_vfl,      "Ohm",  "diff. Widerstand bei V_fl"),
+            ("R_diff_ion_Ohm",  r.R_diff_ion,      "Ohm",  "Ionensättigungs-Widerstand"),
+            ("R_diff_esat_Ohm", r.R_diff_esat,     "Ohm",  "Elektronensättigungs-Widerstand"),
+            ("snr_ion",         r.snr_ion,         "",     "SNR der Ionensättigung"),
+            ("te_55_eV",        (r.te_sensitivitaet or {}).get(55, float("nan")), "eV", "T_e bei 55 % Obergrenze"),
+            ("te_65_eV",        (r.te_sensitivitaet or {}).get(65, float("nan")), "eV", "T_e bei 65 % Obergrenze"),
+            ("te_75_eV",        (r.te_sensitivitaet or {}).get(75, float("nan")), "eV", "T_e bei 75 % Obergrenze"),
+            ("flags",           r.flags_text(),    "",     "Qualitäts-Flags"),
         ]
+        if r.leermessung:
+            zeilen += [
+                ("offset_strom_A", r.offset_strom, "A",   "mittlerer Offsetstrom"),
+                ("rms_rauschen_A", r.rms_rauschen, "A",   "RMS-Stromrauschen"),
+                ("peak_to_peak_A", r.peak_to_peak, "A",   "Peak-to-Peak-Strom"),
+                ("R_leck_Ohm",     r.R_leck,       "Ohm", "Leckwiderstand"),
+            ]
         if ds.plasma_ergebnis is not None:
             p = ds.plasma_ergebnis
             zeilen += [
@@ -1556,7 +1555,7 @@ class AnalyseGUI(tk.Tk):
         with open(pfad, "w", newline="", encoding="utf-8") as f:
             f.write(f"# Langmuir Analyseergebnisse — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"# Quelldatei: {ds.pfad.name}\n")
-            f.write(f"# Strom-Quelle: {ds.strom_quelle}   Sweep: {ds.meta.get('sweep_richtung','?')}\n")
+            f.write(f"# Strom-Quelle: {ds.strom_quelle}   Modus: {ds.meta.get('modus','?')}\n")
             if ds.plausi:
                 f.write(f"# PLAUSIBILITÄT: {len(ds.plausi)} Hinweis(e) —\n")
                 for h in ds.plausi:
@@ -1608,12 +1607,13 @@ class AnalyseGUI(tk.Tk):
             messagebox.showinfo("Nichts zu exportieren", "Noch keine Datei analysiert.")
             return
         pfad = self._ausgabe_ordner() / f"batch_master_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-        spalten = ["datei", "strom_quelle", "sweep", "filter", "fenster", "deriv",
+        spalten = ["datei", "strom_quelle", "modus", "deriv", "fenster_V",
                    "V_fl_V", "V_p_V", "V_p_d2_V", "T_e_eV", "T_e_err_eV", "te_R2",
                    "I_ion_sat_A", "I_ion_sat_err_A", "ion_R2",
                    "I_e_sat_A", "I_e_sat_err_A", "esat_R2",
-                   "R_diff_min_Ohm", "verh_esat_ion",
-                   "n_e_m3", "n_e_err_m3", "n_e_esat_m3", "v_bohm_mps", "gas", "A_mm2"]
+                   "R_diff_min_Ohm", "R_diff_vfl_Ohm", "verh_esat_ion",
+                   "n_e_m3", "n_e_err_m3", "n_e_esat_m3", "v_bohm_mps", "gas", "A_mm2",
+                   "flags"]
         with open(pfad, "w", newline="", encoding="utf-8") as f:
             f.write(f"# Batch-Master — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             writer = _csv.writer(f)
@@ -1625,16 +1625,17 @@ class AnalyseGUI(tk.Tk):
                     return f"{v:.6g}" if isinstance(v, (int, float)) and np.isfinite(v) else (
                         "nan" if isinstance(v, (int, float)) else str(v))
                 writer.writerow([
-                    ds.pfad.name, ds.strom_quelle, ds.meta.get("sweep_richtung", "?"),
-                    ds.analyzer.filter_method, ds.analyzer.savgol_window, ds.analyzer.deriv_method,
+                    ds.pfad.name, ds.strom_quelle, ds.meta.get("modus", "?"),
+                    ds.analyzer.deriv_method, g(ds.analyzer.win_volt),
                     g(r.V_fl), g(r.V_p), g(r.V_p_d2 if r.V_p_d2 is not None else float("nan")),
                     g(r.T_e), g(r.T_e_err), g(r.te_r2),
                     g(r.I_ion_sat), g(r.I_ion_sat_err), g(r.ion_r2),
                     g(r.I_e_sat), g(r.I_e_sat_err), g(r.esat_r2),
-                    g(r.R_diff_min), g(r.verhaeltnis_esat_ion),
+                    g(r.R_diff_min), g(r.R_diff_vfl), g(r.verhaeltnis_esat_ion),
                     g(p.n_e_m3) if p else "nan", g(p.n_e_err_m3) if p else "nan",
                     g(p.n_e_aus_esat_m3) if p else "nan", g(p.v_bohm) if p else "nan",
                     (p.gas if p else ""), g(ds.flaeche_mm2) if ds.flaeche_mm2 else "nan",
+                    r.flags_text(),
                 ])
         self._log(f"[Export] Batch-Master-CSV: {pfad}  ({len(analysiert)} Zeilen)\n", _TAG_OK)
         self._status(f"Batch-Master gespeichert: {pfad.name}")

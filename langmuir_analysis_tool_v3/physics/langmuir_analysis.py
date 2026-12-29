@@ -1,40 +1,34 @@
 """
 Physikalische Auswertungs-Engine für die Langmuirsonde
 =======================================================
-Implementiert die Standard-Einzel-Langmuirsonden-Analyse für eine
-planare Sonde im dünnen-Schicht-(Bohm-)Regime.
+Standard-Einzel-Langmuirsonden-Analyse für eine planare Sonde (einfache Sonde
+oder Guardring) im dünnen-Schicht-(Bohm-)Regime. Reine Hin-Sweeps (ΔV > 0).
 
-Analyse-Pipeline (in dieser Reihenfolge):
-  0. (optional) Strom-Korrektur (Offset / Leckwiderstand / Leermessung)
-  0b.(optional) äquidistantes Resampling vor dem Filtern
-  1. Glättung (Savitzky-Golay / Gauß / Gleitender Mittelwert / Median / …)
-  2. Schwebepotential  V_fl   → Nulldurchgang des geglätteten Stroms
-  3. 1. & 2. Ableitung dI/dV, d²I/dV²  → np.gradient oder Savitzky-Golay
-  4. Plasmapotential   V_p    → Maximum von dI/dV (= Minimum von R_diff)
-                                 zusätzlich: Nulldurchgang von d²I/dV²
-  5. Ionensättigungsfit I_ion(V) → Linearer Fit im stark negativen Bias-Bereich
-  6. Elektronentemperatur T_e [eV] → Steigung von ln(I_e) vs V in [V_fl, V_p]
-  7. Elektronensättigung I_e_sat  → Linearer Fit für V > V_p (Scheidenexpansion)
+Grundprinzip (robust gegen reale Messungen):
+  • Ableitungen dI/dV, d²I/dV² werden per Savitzky-Golay DIREKT auf den Rohdaten
+    berechnet (deriv=1/2), NICHT auf einem vorgeglätteten I(V). Vorglätten erzeugt
+    am Übergang einen Unterschwinger und verschiebt V_fl.
+  • V_fl, Ionensättigungs-Fit und T_e-Fit laufen ebenfalls auf den Rohdaten.
+  • Spannungsadaptives Fenster: Fensterbreite in Volt (Default 0.40 V), intern auf
+    die Schrittweite dV = median(|diff(V)|) umgerechnet.
 
-Zusätzlich berechnet die Engine:
-  • den differentiellen Widerstand  R_diff(V) = dV/dI = (dI/dV)⁻¹
-  • R²-Werte und Standardfehler aller linearen Fits (Unsicherheiten)
-  • das Verhältnis I_e_sat / |I_ion_sat| als Plausibilitäts-Quercheck
+Pipeline:
+  0.  Strom-Korrektur (Offset / Leckwiderstand / Leermessung) — optional
+  0b. Leermessungs-Detektor (kein Plasma → Fits überspringen, Kennwerte ausgeben)
+  1.  Ableitungen dI/dV, d²I/dV² (SavGol auf Rohdaten)
+  2.  Plasmapotential V_p = argmax(dI/dV); zusätzlich V_p(d²I/dV²=0); Rand-Check
+  3.  Ionensättigung: Existenzprüfung + linearer Fit / Mittelwert / keiner
+  4.  Schwebepotential V_fl (robust: 0 / 1 / Cluster / Rauschen)
+  5.  Elektronentemperatur T_e aus ln(I_e)-Steigung, Fit auf 5–65 % des Übergangs
+  6.  Elektronensättigung I_e_sat (lokaler Fit nach dem Knie, auf V_p extrapoliert)
+  7.  Differentieller Widerstand R_diff und Unsicherheits-Kennwerte
 
-Verfügbare Filtermethoden:
-  "savgol"   – Savitzky-Golay (Standard, bewahrt Kurvenform am besten)
-  "gaussian" – Gauß-Faltung (sanfte Glättung)
-  "moving"   – Einfacher gleitender Mittelwert (Box-Kernel)
-  "median"   – Medianfilter (robust gegen Einzelausreißer/Spikes)
-  "butterworth" – Butterworth-Tiefpass 4. Ordnung (nullphasig)
-  "spike_savgol" – Zweistufig: Medianfilter + SavGol
-  "none"     – Keine Filterung (Rohdaten direkt verwenden)
+Alle problematischen Fälle führen zu Flags (siehe LangmuirResults.flags) und
+NaN-Werten statt zu Abbrüchen.
 
 Physikalischer Hintergrund:
-  Im Übergangsbereich (V_fl ≤ V ≤ V_p) folgt der Elektronenstrom einer
-  retardierten Maxwell-Verteilung:
-      I_e(V) = I_e_sat · exp((V − V_p) / T_e)
-  Der natürliche Logarithmus ergibt eine Gerade mit Steigung 1/T_e [eV⁻¹].
+  Im Übergangsbereich (V_fl ≤ V ≤ V_p): I_e(V) = I_e_sat · exp((V − V_p)/T_e),
+  ln(I_e) ist linear in V mit Steigung 1/T_e.
 
 Literatur:
   Lieberman & Lichtenberg, "Principles of Plasma Discharges", 2nd ed., §2.3
@@ -47,14 +41,17 @@ import warnings
 import numpy as np
 from scipy.signal import savgol_filter, butter, filtfilt  # type: ignore
 from scipy.ndimage import gaussian_filter1d, median_filter, uniform_filter1d  # type: ignore
-from dataclasses import dataclass
-from typing import Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Optional, Tuple, List
 
-# Gültige Filterbezeichnungen – wird auch von der GUI importiert
-FILTER_METHODS = ("savgol", "gaussian", "moving", "median", "butterworth", "spike_savgol", "none")
+# Gültige Filterbezeichnungen (nur für die Darstellung von I_smooth) – GUI importiert dies
+FILTER_METHODS = ("none", "savgol", "gaussian", "moving", "median", "butterworth", "spike_savgol")
 
 # Verfügbare Methoden zur Berechnung der Ableitungen
-DERIV_METHODS = ("gradient", "savgol")
+DERIV_METHODS = ("savgol", "gradient")
+
+# Standard-Fensterbreite des SavGol-Fensters in Volt (spannungsadaptiv)
+WIN_VOLT_DEFAULT = 0.40
 
 
 # ====================================================================== #
@@ -62,180 +59,128 @@ DERIV_METHODS = ("gradient", "savgol")
 # ====================================================================== #
 
 class AnalysisError(RuntimeError):
-    """Wird ausgelöst wenn die physikalische Analyse kein sinnvolles Ergebnis liefern kann."""
+    """Wird nur noch bei grundsätzlich unmöglichen Eingaben ausgelöst
+    (z. B. <10 Punkte, identische Spannungen). Reale Messprobleme erzeugen Flags."""
 
 
 # ====================================================================== #
-#  Freie Hilfsfunktionen – Ableitungen, differentieller Widerstand,
-#  Korrektur, Resampling, lineare Fits mit Unsicherheiten
+#  Einheiten-Formatierung (von GUI und Plotter genutzt)
+# ====================================================================== #
+
+def formatiere_strom(I_A: float, komma: bool = True) -> str:
+    """Strom konsistent formatieren: |I| < 0.1 mA in µA, sonst in mA."""
+    if I_A is None or not np.isfinite(I_A):
+        return "—"
+    if abs(I_A) < 0.1e-3:
+        s = f"{I_A * 1e6:.2f} µA"
+    else:
+        s = f"{I_A * 1e3:.3f} mA"
+    return s.replace(".", ",") if komma else s
+
+
+def formatiere_widerstand(R_ohm: float, komma: bool = True) -> str:
+    """Widerstand konsistent formatieren: < 1 kΩ in Ω, sonst in kΩ."""
+    if R_ohm is None or not np.isfinite(R_ohm):
+        return "—"
+    if abs(R_ohm) < 1000.0:
+        s = f"{R_ohm:.1f} Ω"
+    else:
+        s = f"{R_ohm / 1000.0:.3f} kΩ"
+    return s.replace(".", ",") if komma else s
+
+
+def formatiere_spannung(V: float, komma: bool = True) -> str:
+    if V is None or not np.isfinite(V):
+        return "—"
+    s = f"{V:+.3f} V"
+    return s.replace(".", ",") if komma else s
+
+
+# ====================================================================== #
+#  Freie Hilfsfunktionen
 # ====================================================================== #
 
 def berechne_ableitungen(
     V: np.ndarray,
     I: np.ndarray,
-    method: str = "gradient",
+    method: str = "savgol",
     savgol_window: int = 21,
     savgol_polyorder: int = 3,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    1. und 2. Ableitung dI/dV und d²I/dV² einer Kennlinie berechnen.
+    1. und 2. Ableitung dI/dV und d²I/dV² DIREKT aus den (Roh-)Daten.
 
-    Parameter
-    ---------
-    V, I : np.ndarray
-        Spannungs- und Stromarray (gleiche Länge, V monoton steigend).
-    method : str
-        "gradient" – zentrales Differenzenverfahren (np.gradient).
-                     Für unglätte/rohe Daten; d²I/dV² wird durch zweifaches
-                     Anwenden von np.gradient gebildet (rauschverstärkend).
-        "savgol"   – analytische Ableitung über Savitzky-Golay (deriv=1/2),
-                     mit delta = mittlerer Spannungsschritt dV. Deutlich
-                     rauschärmer, da Fit statt reiner Differenz.
-    savgol_window, savgol_polyorder : int
-        Nur bei method="savgol" relevant (Fensterlänge / Polynomgrad).
-
-    Rückgabe
-    --------
-    (dIdV, d2IdV2) : Tuple[np.ndarray, np.ndarray]
+    method="savgol": analytische Ableitung über Savitzky-Golay (deriv=1/2,
+    delta=median(diff V)). Rauschärmer, keine Doppelglättung.
+    method="gradient": zentrale Differenzen (np.gradient), rauschverstärkend.
     """
     V = np.asarray(V, dtype=float)
     I = np.asarray(I, dtype=float)
     n = len(I)
-
     if method not in DERIV_METHODS:
         raise ValueError(f"method muss einer von {DERIV_METHODS} sein, erhalten: '{method}'")
 
     if method == "savgol":
-        # Mittlerer Spannungsschritt als delta (SavGol erwartet äquidistante Abtastung;
-        # bei leicht ungleichmäßigem Gitter ist der Median-Schritt die beste Näherung).
-        dvs = np.diff(V)
+        dvs = np.abs(np.diff(V))
         delta = float(np.median(dvs)) if len(dvs) else 1.0
-        if delta == 0.0:
+        if delta <= 0.0:
             delta = 1.0
-        w = _ungerade_fenster(savgol_window, n, savgol_polyorder)
-        # SavGol braucht polyorder >= 2 für die 2. Ableitung
         poly = max(savgol_polyorder, 2)
-        w = max(w, poly + 1)
-        if w % 2 == 0:
-            w += 1
+        w = _ungerade_fenster(savgol_window, n, poly)
         dIdV   = savgol_filter(I, w, poly, deriv=1, delta=delta)
         d2IdV2 = savgol_filter(I, w, poly, deriv=2, delta=delta)
         return dIdV, d2IdV2
 
-    # method == "gradient"
     dIdV   = np.gradient(I, V)
     d2IdV2 = np.gradient(dIdV, V)
     return dIdV, d2IdV2
 
 
-def differentieller_widerstand(
-    dIdV: np.ndarray,
-    eps: float = 1e-9,
-) -> np.ndarray:
+def differentieller_widerstand(dIdV: np.ndarray, schwelle: float = 1e-9) -> np.ndarray:
     """
-    Differentiellen Widerstand R_diff(V) = dV/dI = (dI/dV)⁻¹ berechnen.
-
-    Punkte mit |dI/dV| < eps (flache Plateaus, Rauschen im Ionen- und
-    Elektronensättigungsbereich) würden bei der Division zu ±∞ führen und
-    werden sauber auf np.nan maskiert, damit der Plot nicht explodiert.
-
-    Parameter
-    ---------
-    dIdV : np.ndarray   differentielle Leitfähigkeit (A/V)
-    eps  : float        Schwelle unterhalb derer die Leitfähigkeit als 0 gilt (A/V)
-
-    Rückgabe
-    --------
-    R_diff : np.ndarray   differentieller Widerstand (Ω), np.nan wo instabil
+    R_diff(V) = 1/(dI/dV). Punkte mit dI/dV <= schwelle (Polstellen, Rauschen,
+    negative Werte) werden auf NaN maskiert, damit der Plot nicht explodiert.
     """
     dIdV = np.asarray(dIdV, dtype=float)
     R = np.full_like(dIdV, np.nan, dtype=float)
-    gueltig = np.abs(dIdV) >= eps
+    gueltig = dIdV > max(0.0, schwelle)
     R[gueltig] = 1.0 / dIdV[gueltig]
     return R
 
 
 def korrigiere_strom(
-    V: np.ndarray,
-    I: np.ndarray,
-    i_offset: float = 0.0,
-    r_leak: Optional[float] = None,
-    leer_V: Optional[np.ndarray] = None,
-    leer_I: Optional[np.ndarray] = None,
+    V: np.ndarray, I: np.ndarray,
+    i_offset: float = 0.0, r_leak: Optional[float] = None,
+    leer_V: Optional[np.ndarray] = None, leer_I: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """
-    Strom-Rohdaten um Offset, Leckwiderstand und/oder Leermessung korrigieren.
-
-        I_korr = I − I_0 − V / R_leck − I_leer(V)
-
-    Parameter
-    ---------
-    V, I     : np.ndarray   Spannung (V) und gemessener Strom (A)
-    i_offset : float        konstanter Stromoffset I_0 (A), der abgezogen wird
-    r_leak   : float|None   Leckwiderstand R_leck (Ω); zieht den ohmschen
-                            Leckstrom V/R_leck ab. None → keine Korrektur.
-    leer_V,
-    leer_I   : np.ndarray|None
-                            Separat geladene Leermessung („ohne Plasma").
-                            Wird auf das V-Gitter der Messung interpoliert und
-                            punktweise abgezogen. Beide müssen gesetzt sein.
-
-    Rückgabe
-    --------
-    I_korr : np.ndarray
-    """
+    """I_korr = I − I_0 − V/R_leck − I_leer(V)."""
     V = np.asarray(V, dtype=float)
     I_korr = np.asarray(I, dtype=float).copy()
-
     if i_offset:
         I_korr = I_korr - float(i_offset)
-
     if r_leak is not None and r_leak != 0.0:
         I_korr = I_korr - V / float(r_leak)
-
     if leer_V is not None and leer_I is not None:
         leer_V = np.asarray(leer_V, dtype=float)
         leer_I = np.asarray(leer_I, dtype=float)
         if len(leer_V) >= 2:
-            # Auf das Messgitter interpolieren (Ränder werden gehalten)
             ordnung = np.argsort(leer_V)
-            I_leer_interp = np.interp(V, leer_V[ordnung], leer_I[ordnung])
-            I_korr = I_korr - I_leer_interp
-
+            I_korr = I_korr - np.interp(V, leer_V[ordnung], leer_I[ordnung])
     return I_korr
 
 
-def resample_aequidistant(
-    V: np.ndarray,
-    I: np.ndarray,
-    n: Optional[int] = None,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Kennlinie auf ein gleichmäßiges (äquidistantes) Spannungsgitter interpolieren.
-
-    Nützlich vor SavGol-/Butterworth-Filtern, die eine konstante Abtastrate
-    annehmen. V muss monoton steigend sein.
-
-    Parameter
-    ---------
-    V, I : np.ndarray
-    n    : int|None   Zielpunktzahl (Standard: wie Eingang).
-
-    Rückgabe
-    --------
-    (V_neu, I_neu)
-    """
+def resample_aequidistant(V, I, n: Optional[int] = None):
+    """Kennlinie auf gleichmäßiges V-Gitter interpolieren."""
     V = np.asarray(V, dtype=float)
     I = np.asarray(I, dtype=float)
     if n is None:
         n = len(V)
     V_neu = np.linspace(V.min(), V.max(), n)
-    I_neu = np.interp(V_neu, V, I)
-    return V_neu, I_neu
+    return V_neu, np.interp(V_neu, V, I)
 
 
 def _ungerade_fenster(w: int, n: int, polyorder: int) -> int:
-    """Fensterlänge auf eine gültige ungerade Zahl ≤ n und > polyorder klemmen."""
+    """Fensterlänge auf ungerade Zahl in [polyorder+1, n] klemmen."""
     w = int(w)
     w = min(w, n if n % 2 == 1 else n - 1)
     w = max(w, polyorder + 1)
@@ -244,27 +189,31 @@ def _ungerade_fenster(w: int, n: int, polyorder: int) -> int:
     return w
 
 
-def linfit_mit_unsicherheit(
-    x: np.ndarray,
-    y: np.ndarray,
-) -> Tuple[np.ndarray, float, float, float, np.ndarray]:
+def _fenster_aus_volt(V: np.ndarray, win_volt: float) -> Tuple[int, float]:
     """
-    Linearer Fit y = m·x + b mit R² und Standardfehlern.
+    Spannungsadaptives SavGol-Fenster: win = round(win_volt / dV), ungerade,
+    geklemmt auf [5, max(5, (len(V)//5) | 1)].
+    """
+    V = np.asarray(V, dtype=float)
+    dvs = np.abs(np.diff(V))
+    dV = float(np.median(dvs)) if len(dvs) else 1.0
+    if dV <= 0.0:
+        dV = 1.0
+    win = int(round(win_volt / dV))
+    if win % 2 == 0:
+        win += 1
+    obere = max(5, (len(V) // 5) | 1)
+    win = max(5, min(win, obere))
+    if win % 2 == 0:
+        win += 1
+    return win, dV
 
-    Rückgabe
-    --------
-    poly          : np.ndarray  [m, b]
-    r2            : float        Bestimmtheitsmaß
-    steigung_err  : float        Standardfehler der Steigung m
-    achse_err     : float        Standardfehler des Achsenabschnitts b
-    cov           : np.ndarray   2x2 Kovarianzmatrix (nan wenn nicht bestimmbar)
-    """
+
+def linfit_mit_unsicherheit(x, y):
+    """Linearer Fit y=m·x+b mit R², Steigungs- und Achsenabschnitt-Fehler + Kovarianz."""
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
     n = len(x)
-
-    # Kovarianz nur bestimmbar wenn genug Freiheitsgrade (n > deg + 2)
-    cov: np.ndarray
     if n > 3:
         try:
             poly, cov = np.polyfit(x, y, 1, cov=True)
@@ -274,25 +223,19 @@ def linfit_mit_unsicherheit(
     else:
         poly = np.polyfit(x, y, 1)
         cov = np.full((2, 2), np.nan)
-
-    yhat   = np.polyval(poly, x)
+    yhat = np.polyval(poly, x)
     ss_res = float(np.sum((y - yhat) ** 2))
     ss_tot = float(np.sum((y - np.mean(y)) ** 2))
-    r2     = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+    se_m = float(np.sqrt(cov[0, 0])) if np.isfinite(cov[0, 0]) else float("nan")
+    se_b = float(np.sqrt(cov[1, 1])) if np.isfinite(cov[1, 1]) else float("nan")
+    return poly, float(r2), se_m, se_b, cov
 
-    steigung_err = float(np.sqrt(cov[0, 0])) if np.isfinite(cov[0, 0]) else float("nan")
-    achse_err    = float(np.sqrt(cov[1, 1])) if np.isfinite(cov[1, 1]) else float("nan")
-    return poly, float(r2), steigung_err, achse_err, cov
 
-
-def _wert_unsicherheit_bei(poly_x: float, cov: np.ndarray) -> float:
-    """
-    Standardfehler des linearen Fit-Werts m·x + b an der Stelle x = poly_x,
-    aus der Kovarianzmatrix: var = Jᵀ C J mit J = [x, 1].
-    """
+def _wert_unsicherheit_bei(x0: float, cov: np.ndarray) -> float:
     if not np.all(np.isfinite(cov)):
         return float("nan")
-    J = np.array([poly_x, 1.0])
+    J = np.array([x0, 1.0])
     var = float(J @ cov @ J)
     return float(np.sqrt(var)) if var >= 0 else float("nan")
 
@@ -303,80 +246,98 @@ def _wert_unsicherheit_bei(poly_x: float, cov: np.ndarray) -> float:
 
 @dataclass
 class LangmuirResults:
-    """
-    Behälter für alle extrahierten Plasmaparameter.
+    """Behälter für alle extrahierten Größen. Ströme in A, Spannungen in V,
+    T_e in eV, Widerstände in Ω. Nicht bestimmbare Größen sind NaN/None."""
+    V_fl:        float
+    V_p:         float
+    T_e:         float
+    I_ion_sat:   float
+    I_e_sat:     float
+    poly_ion:    Optional[np.ndarray]
+    poly_esat:   Optional[np.ndarray]
+    poly_te:     Optional[np.ndarray]
+    ln_Ie:       np.ndarray
+    V_te_region: np.ndarray
 
-    Alle Ströme in Ampere, alle Spannungen in Volt, T_e in eV,
-    Widerstände in Ohm.
-    """
-    V_fl:        float           # Schwebepotential (V)  – wo der Nettostrom = 0 ist
-    V_p:         float           # Plasmapotential (V)   – wo dI/dV maximal ist
-    T_e:         float           # Elektronentemperatur (eV)
-    I_ion_sat:   float           # Ionensättigungsstrom (A, < 0)
-    I_e_sat:     float           # Elektronensättigungsstrom (A, > 0)
-    poly_ion:    np.ndarray      # Koeffizienten des linearen Ionensättigungs-Fits [Steigung, Achsenabschnitt]
-    poly_esat:   Optional[np.ndarray]  # Koeffizienten des Elektronensättigungs-Fits (None wenn < 3 Punkte)
-    poly_te:     np.ndarray      # Koeffizienten des ln(I_e)-Fits für T_e-Bestimmung
-    ln_Ie:       np.ndarray      # ln(Elektronenstrom) im Übergangsbereich
-    V_te_region: np.ndarray      # Spannungspunkte die für den T_e-Fit verwendet wurden
+    V_p_d2:      Optional[float] = None
+    R_diff_min:  float = float("nan")
+    R_diff_vfl:  float = float("nan")
+    R_diff_ion:  float = float("nan")
+    R_diff_esat: float = float("nan")
 
-    # ── Erweiterungen (mit Defaults → rückwärtskompatibel) ──────────────────
-    V_p_d2:      Optional[float] = None   # Plasmapotential aus Nulldurchgang d²I/dV²
-    R_diff_min:  float = float("nan")     # minimaler differentieller Widerstand (Ω)
+    T_e_err:        float = float("nan")
+    te_r2:          float = float("nan")
+    I_ion_sat_err:  float = float("nan")
+    ion_r2:         float = float("nan")
+    I_e_sat_err:    float = float("nan")
+    esat_r2:        float = float("nan")
+    I_ion_std:      float = float("nan")   # Stromrauschen aus Ionensättigung
+    snr_ion:        float = float("nan")
 
-    # Unsicherheiten / Güte der Fits
-    T_e_err:         float = float("nan")  # Standardfehler von T_e (eV)
-    te_r2:           float = float("nan")  # R² des ln(I_e)-Fits
-    I_ion_sat_err:   float = float("nan")  # Standardfehler von I_ion_sat (A)
-    ion_r2:          float = float("nan")  # R² des Ionensättigungs-Fits
-    I_e_sat_err:     float = float("nan")  # Standardfehler von I_e_sat (A)
-    esat_r2:         float = float("nan")  # R² des Elektronensättigungs-Fits
-
-    # Plausibilitäts-Quercheck
-    verhaeltnis_esat_ion: float = float("nan")  # I_e_sat / |I_ion_sat|
-
-    # Tatsächlich verwendeter T_e-Fit-Bereich (V_min, V_max)
+    verhaeltnis_esat_ion: float = float("nan")
     te_fit_bereich: Optional[Tuple[float, float]] = None
+    te_sensitivitaet: Optional[dict] = None  # {55: T_e, 65: T_e, 75: T_e}
+
+    # Qualitäts-Flags (z. B. "LEERMESSUNG", "KEINE_IONSAT", "TE_R2_NIEDRIG" …)
+    flags: List[str] = field(default_factory=list)
+
+    # Leermessungs-Kennwerte (nur gesetzt wenn flags enthält "LEERMESSUNG")
+    leermessung:   bool  = False
+    offset_strom:  float = float("nan")
+    rms_rauschen:  float = float("nan")
+    peak_to_peak:  float = float("nan")
+    R_leck:        float = float("nan")
 
     def als_dict(self) -> dict:
-        """Gibt die skalaren Ergebnisse als einfaches Dictionary zurück (ohne Arrays)."""
         return {
-            "V_fl_V":      self.V_fl,
-            "V_p_V":       self.V_p,
-            "V_p_d2_V":    self.V_p_d2,
-            "T_e_eV":      self.T_e,
-            "T_e_err_eV":  self.T_e_err,
-            "I_ion_sat_A": self.I_ion_sat,
-            "I_e_sat_A":   self.I_e_sat,
-            "R_diff_min_Ohm": self.R_diff_min,
+            "V_fl_V": self.V_fl, "V_p_V": self.V_p, "V_p_d2_V": self.V_p_d2,
+            "T_e_eV": self.T_e, "T_e_err_eV": self.T_e_err,
+            "I_ion_sat_A": self.I_ion_sat, "I_e_sat_A": self.I_e_sat,
+            "R_diff_min_Ohm": self.R_diff_min, "flags": ";".join(self.flags),
         }
 
-    # Alias für Rückwärtskompatibilität
     def as_dict(self) -> dict:
         return self.als_dict()
 
+    def flags_text(self) -> str:
+        return "  ".join(self.flags) if self.flags else "OK"
+
     def zusammenfassung(self) -> str:
-        """Gibt eine lesbare Zusammenfassung der Ergebnisse zurück."""
-        vp_d2 = f"{self.V_p_d2:+.3f} V" if self.V_p_d2 is not None else "—"
-        rmin  = f"{self.R_diff_min:.1f} Ω" if np.isfinite(self.R_diff_min) else "—"
-        te_err = f" ± {self.T_e_err:.3f}" if np.isfinite(self.T_e_err) else ""
-        zeilen = [
+        if self.leermessung:
+            return "\n".join([
+                "=" * 40,
+                "  LEERMESSUNG — kein Plasmasignal",
+                "=" * 40,
+                f"  Offsetstrom  Ī      = {formatiere_strom(self.offset_strom)}",
+                f"  RMS-Rauschen σ_I    = {formatiere_strom(self.rms_rauschen)}",
+                f"  Peak-to-Peak        = {formatiere_strom(self.peak_to_peak)}",
+                f"  Leckwiderstand      = {formatiere_widerstand(self.R_leck)}",
+                "=" * 40,
+                f"  Flags: {self.flags_text()}",
+                "=" * 40,
+            ])
+        te_err = f" ± {self.T_e_err:.3f}".replace(".", ",") if np.isfinite(self.T_e_err) else ""
+        vp_d2 = formatiere_spannung(self.V_p_d2) if self.V_p_d2 is not None else "—"
+        verh = f"{self.verhaeltnis_esat_ion:.1f}".replace(".", ",") if np.isfinite(self.verhaeltnis_esat_ion) else "—"
+        te_str = f"{self.T_e:.3f}".replace(".", ",") if np.isfinite(self.T_e) else "—"
+        return "\n".join([
             "=" * 40,
             "  Langmuir-Sonden Analyseergebnisse",
             "=" * 40,
-            f"  Schwebepotential   V_fl   = {self.V_fl:+.3f} V",
-            f"  Plasmapotential    V_p    = {self.V_p:+.3f} V",
-            f"  V_p (d²I/dV²=0)           = {vp_d2}",
-            f"  Elektronentemp.   T_e    =  {self.T_e:.3f}{te_err} eV",
-            f"  Ionensättig.-Str. I_ion  =  {self.I_ion_sat * 1e3:.3f} mA",
-            f"  Elektronen-Sät.   I_e_sat=  {self.I_e_sat * 1e3:.3f} mA",
-            f"  R_diff (Minimum)          =  {rmin}",
-            f"  I_e_sat/|I_ion_sat|       =  {self.verhaeltnis_esat_ion:.1f}",
+            f"  Schwebepotential V_fl   = {formatiere_spannung(self.V_fl)}",
+            f"  Plasmapotential  V_p    = {formatiere_spannung(self.V_p)}",
+            f"  V_p (d²I/dV²=0)         = {vp_d2}",
+            f"  Elektronentemp.  T_e    = {te_str}{te_err} eV",
+            f"  Ionensättig.    I_ion   = {formatiere_strom(self.I_ion_sat)}",
+            f"  Elektronensät.  I_e_sat = {formatiere_strom(self.I_e_sat)}",
+            f"  R_diff(V_p)/min         = {formatiere_widerstand(self.R_diff_min)}",
+            f"  R_diff(V_fl)            = {formatiere_widerstand(self.R_diff_vfl)}",
+            f"  I_e_sat/|I_ion|         = {verh}",
             "=" * 40,
-        ]
-        return "\n".join(zeilen)
+            f"  Flags: {self.flags_text()}",
+            "=" * 40,
+        ])
 
-    # Alias für Rückwärtskompatibilität (GUI ruft summary() auf)
     def summary(self) -> str:
         return self.zusammenfassung()
 
@@ -387,651 +348,617 @@ class LangmuirResults:
 
 class LangmuirAnalyzer:
     """
-    Schritt-für-Schritt Physikanalyse einer planaren Langmuirsonden-I(V)-Kennlinie.
+    Analyse einer planaren Langmuirsonden-I(V)-Kennlinie (Hin-Sweep).
 
-    Parameter
-    ---------
-    V : array-like
-        Spannungsarray (V), monoton steigend.
-    I : array-like
-        Gemessenes Stromarray (A), gleiche Länge wie V.
-    savgol_window : int
-        Filterfensterlänge (wird von allen Filtermethoden verwendet).
-        **Faustregel:** savgol_window × dV ≤ T_e (in eV).
-        Standard 21 ist gut für 1000-Punkte-Sweeps über 100 V (dV = 0,1 V/Punkt).
-    savgol_polyorder : int
-        Polynomgrad für den Savitzky-Golay-Filter. Standard 3.
-    ion_fit_range : (float, float) | None
-        Spannungsbereich (V_min, V_max) für den Ionensättigungsfit.
-        None (Standard) = **automatisch**: untere ~40 % des Spannungsbereichs
-        unterhalb V_fl (tief im Ionenast), passt sich dem jeweiligen Sweep an.
-        Ein explizites Tupel wird auf den tatsächlichen Sweep-Bereich begrenzt.
-    filter_method : str
-        Eine der Methoden aus FILTER_METHODS (Standard: "savgol").
-    te_fit_range : (float, float) | None
-        Manueller Spannungsbereich für den T_e-Fit. None → automatisch [V_fl, V_p].
-        Nützlich um Knie-Abrundung und Serienwiderstands-Plateaus auszuschließen.
-    deriv_method : str
-        "gradient" oder "savgol" (siehe berechne_ableitungen()).
-    noise_floor : float
-        Minimaler Elektronenstrom (A) der im ln(I_e)-Fit berücksichtigt wird.
-        Standard 10 fA (SMU-Grenze); bei Keithley-DMM-Messungen höher setzen (~1–10 nA).
-    i_offset, r_leak, leer_V, leer_I :
-        Parameter der Strom-Korrektur (siehe korrigiere_strom()).
-    resample : bool
-        Wenn True (und gefiltert wird), werden die Daten vor dem Filtern auf
-        ein äquidistantes V-Gitter interpoliert.
+    Wichtige Parameter
+    ------------------
+    filter_method : str   Nur für die DARSTELLUNG von I_smooth (Default "none" =
+                          Rohdaten). Die Ableitungen und alle Fits laufen auf den
+                          Rohdaten, unabhängig davon.
+    deriv_method  : str   "savgol" (Default, Ableitung direkt auf Rohdaten) oder
+                          "gradient".
+    win_volt      : float Spannungsadaptive Fensterbreite in Volt (Default 0.40 V).
+    savgol_polyorder : int  Polynomgrad (Default 3).
+    ion_fit_range : (float,float)|None  Fester Ionen-Fit-Bereich oder None=automatisch.
+    te_fit_range  : (float,float)|None  Fester T_e-Fit-Bereich oder None=automatisch.
+    noise_floor   : float  Untergrenze für ln(I_e) (Default 1e-8 A).
+    i_offset, r_leak, leer_V, leer_I, resample : Strom-Korrektur / Resampling.
     """
 
-    # Stromauflösung des B2910BL (10 fA) – Standard-Rauschgrenze für ln(I_e).
-    RAUSCHGRENZE: float = 10e-15  # A = 10 fA (theoretische SMU-Grenze)
-    CURR_NOISE_FLOOR: float = 10e-15  # Alias für Rückwärtskompatibilität
+    RAUSCHGRENZE: float = 1e-8   # Default-Rauschgrenze (µA-Sonden)
+    CURR_NOISE_FLOOR: float = 1e-8
 
     def __init__(
-        self,
-        V: np.ndarray,
-        I: np.ndarray,
-        savgol_window:    int   = 21,
-        savgol_polyorder: int   = 3,
-        ion_fit_range:    Optional[Tuple[float, float]] = None,
-        filter_method:    str   = "savgol",
-        te_fit_range:     Optional[Tuple[float, float]] = None,
-        deriv_method:     str   = "gradient",
-        noise_floor:      Optional[float] = None,
-        i_offset:         float = 0.0,
-        r_leak:           Optional[float] = None,
-        leer_V:           Optional[np.ndarray] = None,
-        leer_I:           Optional[np.ndarray] = None,
-        resample:         bool  = False,
+        self, V, I,
+        savgol_window: int = 21,          # Rückwärtskompatibilität; win_volt hat Vorrang
+        savgol_polyorder: int = 3,
+        ion_fit_range: Optional[Tuple[float, float]] = None,
+        filter_method: str = "none",
+        te_fit_range: Optional[Tuple[float, float]] = None,
+        deriv_method: str = "savgol",
+        noise_floor: Optional[float] = None,
+        i_offset: float = 0.0,
+        r_leak: Optional[float] = None,
+        leer_V=None, leer_I=None,
+        resample: bool = False,
+        win_volt: float = WIN_VOLT_DEFAULT,
     ) -> None:
         V_roh = np.asarray(V, dtype=float)
         I_roh = np.asarray(I, dtype=float)
-
-        # Array-Dimensionen prüfen
         if V_roh.shape != I_roh.shape:
-            raise ValueError(
-                f"V und I müssen dieselbe Form haben: {V_roh.shape} vs {I_roh.shape}"
-            )
+            raise ValueError(f"V und I müssen dieselbe Form haben: {V_roh.shape} vs {I_roh.shape}")
         if len(V_roh) < 10:
             raise ValueError("Zu wenige Datenpunkte – mindestens 10 für die Analyse benötigt.")
-
-        # Filter- und Ableitungsmethode validieren
         if filter_method not in FILTER_METHODS:
-            raise ValueError(
-                f"filter_method muss einer von {FILTER_METHODS} sein, erhalten: '{filter_method}'"
-            )
+            raise ValueError(f"filter_method muss einer von {FILTER_METHODS} sein, erhalten: '{filter_method}'")
         if deriv_method not in DERIV_METHODS:
-            raise ValueError(
-                f"deriv_method muss einer von {DERIV_METHODS} sein, erhalten: '{deriv_method}'"
-            )
+            raise ValueError(f"deriv_method muss einer von {DERIV_METHODS} sein, erhalten: '{deriv_method}'")
 
-        # Originaldaten für Referenz behalten
-        self.V_roh = V_roh
-        self.I_roh = I_roh
+        self.V_roh, self.I_roh = V_roh, I_roh
 
-        # ── Schritt 0: Strom-Korrektur ───────────────────────────────────────
-        I_korr = korrigiere_strom(
-            V_roh, I_roh,
-            i_offset=i_offset, r_leak=r_leak,
-            leer_V=leer_V, leer_I=leer_I,
-        )
-
-        # ── Schritt 0b: optionales Resampling (nur wenn gefiltert wird) ──────
+        I_korr = korrigiere_strom(V_roh, I_roh, i_offset=i_offset, r_leak=r_leak,
+                                  leer_V=leer_V, leer_I=leer_I)
         V_arb, I_arb = V_roh, I_korr
-        if resample and filter_method != "none":
+        if resample:
             V_arb, I_arb = resample_aequidistant(V_roh, I_korr)
 
         self.V = V_arb
-        self.I = I_arb
+        self.I = I_arb   # Rohdaten (korrigiert) — Basis für ALLE Fits & Ableitungen
 
-        self.savgol_window    = savgol_window
         self.savgol_polyorder = savgol_polyorder
-        self.ion_fit_range    = ion_fit_range
-        self.filter_method    = filter_method
-        self.te_fit_range     = te_fit_range
-        self.deriv_method     = deriv_method
-        self.noise_floor      = float(noise_floor) if noise_floor is not None else self.RAUSCHGRENZE
-        self.resample         = resample
+        self.ion_fit_range = ion_fit_range
+        self.filter_method = filter_method
+        self.te_fit_range = te_fit_range
+        self.deriv_method = deriv_method
+        self.noise_floor = float(noise_floor) if noise_floor is not None else self.RAUSCHGRENZE
+        self.resample = resample
+        self.win_volt = win_volt
 
-        # Interne Arbeitsarrays – werden schrittweise in analyze() befüllt
-        self.I_smooth:   Optional[np.ndarray] = None
-        self.dIdV:       Optional[np.ndarray] = None
-        self.d2IdV2:     Optional[np.ndarray] = None
-        self.R_diff:     Optional[np.ndarray] = None
+        # Arbeitsarrays
+        self.win, self.dV = _fenster_aus_volt(self.V, self.win_volt)
+        self.savgol_window = self.win   # für Anzeige/Export
+        self.I_smooth: Optional[np.ndarray] = None
+        self.dIdV: Optional[np.ndarray] = None
+        self.d2IdV2: Optional[np.ndarray] = None
+        self.R_diff: Optional[np.ndarray] = None
         self.I_electron: Optional[np.ndarray] = None
+        self.sigma_dI: float = float("nan")
 
     # ================================================================== #
     #  Öffentliche Schnittstelle
     # ================================================================== #
 
     def analyze(self) -> LangmuirResults:
-        """
-        Die vollständige Analyse-Pipeline ausführen und ein LangmuirResults zurückgeben.
+        V, I = self.V, self.I
+        flags: List[str] = []
 
-        Ausnahmen
-        ---------
-        AnalysisError
-            Falls ein physikalisch sinnvolles Ergebnis nicht extrahiert werden kann.
-        """
-        # Schritt 1 – Glättung
+        if self.dV == 0.0:
+            raise AnalysisError("Alle Spannungswerte identisch — keine Analyse möglich.")
+
+        # Darstellungsglättung (nur Plot); Default none → Rohdaten
         self.I_smooth = self._glaetten()
 
-        # Schritt 2 – Schwebepotential
-        V_fl = self._schwebepotential_finden(self.I_smooth)
-
-        # Schritt 3 – Ableitungen und differentieller Widerstand
+        # Schritt 1 — Ableitungen DIREKT auf Rohdaten
         self.dIdV, self.d2IdV2 = berechne_ableitungen(
-            self.V, self.I_smooth,
-            method=self.deriv_method,
-            savgol_window=self.savgol_window,
-            savgol_polyorder=self.savgol_polyorder,
-        )
-        self.R_diff = differentieller_widerstand(self.dIdV)
+            V, I, method=self.deriv_method,
+            savgol_window=self.win, savgol_polyorder=self.savgol_polyorder)
+        # Rauschmaß der 1. Ableitung (MAD)
+        self.sigma_dI = float(1.4826 * np.median(np.abs(self.dIdV - np.median(self.dIdV))))
+        self.R_diff = differentieller_widerstand(
+            self.dIdV, schwelle=max(0.0, 3.0 * self.sigma_dI))
 
-        # Schritt 4 – Plasmapotential (zwei Methoden)
-        V_p    = self._plasmapotential_finden(self.dIdV, V_fl)
-        V_p_d2 = self._plasmapotential_aus_d2(self.d2IdV2, V_fl, V_p)
+        # Schritt 0b — Leermessungs-Detektor
+        if self._ist_leermessung():
+            return self._leermessungs_ergebnis()
 
-        # R_diff-Minimum im physikalisch relevanten Bereich (V ≥ V_fl)
-        R_diff_min = self._r_diff_minimum(V_fl)
+        # Schritt 2 — Plasmapotential
+        idx_vp = int(np.argmax(self.dIdV))
+        V_p = float(V[idx_vp])
+        max_dI = float(self.dIdV[idx_vp])
+        R_diff_min = 1.0 / max_dI if max_dI > 0 else float("nan")
+        V_p_d2 = self._plasmapotential_aus_d2(self.d2IdV2, idx_vp)
+        v_rand = V.max() - 0.05 * (V.max() - V.min())
+        if idx_vp >= len(V) - 3 or V_p >= v_rand:
+            flags.append("V_P_AM_RAND")
 
-        # Schritt 5 – Ionensättigungsstrom
-        poly_ion, I_ion_sat, ion_r2, I_ion_err = self._ionensaettigung_fitten(
-            self.I_smooth, V_fl)
+        # Schritt 3 — Ionensättigung (Existenzprüfung + Fit/Fallback)
+        (poly_ion, I_ion_mean, I_ion_std, ion_r2,
+         I_e, hat_ionsat) = self._ionensaettigung(V_p, max_dI, idx_vp, flags)
 
-        # Schritt 6 – Elektronentemperatur
-        self.I_electron = self.I_smooth - np.polyval(poly_ion, self.V)
-        (poly_te, T_e, T_e_err, te_r2, ln_Ie, V_te,
-         te_bereich) = self._elektronentemperatur_fitten(self.I_electron, V_fl, V_p)
+        # Schritt 4 — Schwebepotential (robust)
+        V_fl = self._schwebepotential(I, V_p, flags)
 
-        # Schritt 7 – Elektronensättigungsstrom
-        poly_esat, I_e_sat, esat_r2, I_e_err = self._elektronensaettigung_fitten(
-            self.I_smooth, V_p)
+        # I_ion_sat: bei vorhandener Ionensättigung auf V_fl extrapolieren,
+        # sonst Mittelwert der Ionensättigung.
+        if hat_ionsat and poly_ion is not None and np.isfinite(V_fl):
+            I_ion_sat = float(np.polyval(poly_ion, V_fl))
+        elif hat_ionsat:
+            I_ion_sat = float(I_ion_mean)
+        else:
+            I_ion_sat = float("nan")
 
-        # Plausibilitäts-Quercheck
-        verhaeltnis = (I_e_sat / abs(I_ion_sat)) if I_ion_sat != 0 else float("nan")
+        # Schritt 5 — Elektronentemperatur
+        (poly_te, T_e, T_e_err, te_r2, ln_Ie, V_te, te_bereich,
+         te_sens) = self._elektronentemperatur(I_e, V_fl, V_p, idx_vp, max_dI,
+                                                I_ion_std, hat_ionsat, flags)
+        self.I_electron = I_e
+
+        # Schritt 6 — Elektronensättigung (lokal)
+        (poly_esat, I_e_sat, esat_r2,
+         I_e_sat_err) = self._elektronensaettigung(I, V_p, idx_vp, max_dI, flags)
+
+        # Schritt 7 — R_diff-Kennwerte
+        R_diff_vfl = self._r_diff_bei_vfl(I, V_fl)
+        R_diff_ion = (1.0 / poly_ion[0]) if (poly_ion is not None and poly_ion[0] != 0) else float("nan")
+        R_diff_esat = (1.0 / poly_esat[0]) if (poly_esat is not None and poly_esat[0] != 0) else float("nan")
+
+        # Sättigungsverhältnis nur bei gültiger Ionensättigung
+        snr_ion = (abs(I_ion_mean) / I_ion_std) if (np.isfinite(I_ion_std) and I_ion_std > 0) else float("nan")
+        if (np.isfinite(I_e_sat) and hat_ionsat and I_ion_sat < 0 and
+                np.isfinite(snr_ion) and snr_ion >= 1.0):
+            verhaeltnis = I_e_sat / abs(I_ion_sat)
+        else:
+            verhaeltnis = float("nan")
+
+        I_ion_err = _wert_unsicherheit_bei(V_fl, _poly_cov(poly_ion)) if poly_ion is not None else float("nan")
 
         return LangmuirResults(
-            V_fl=V_fl,
-            V_p=V_p,
-            T_e=T_e,
-            I_ion_sat=I_ion_sat,
-            I_e_sat=I_e_sat,
-            poly_ion=poly_ion,
-            poly_esat=poly_esat,
-            poly_te=poly_te,
-            ln_Ie=ln_Ie,
-            V_te_region=V_te,
-            V_p_d2=V_p_d2,
-            R_diff_min=R_diff_min,
-            T_e_err=T_e_err,
-            te_r2=te_r2,
-            I_ion_sat_err=I_ion_err,
-            ion_r2=ion_r2,
-            I_e_sat_err=I_e_err,
-            esat_r2=esat_r2,
-            verhaeltnis_esat_ion=verhaeltnis,
-            te_fit_bereich=te_bereich,
+            V_fl=V_fl, V_p=V_p, T_e=T_e, I_ion_sat=I_ion_sat, I_e_sat=I_e_sat,
+            poly_ion=poly_ion, poly_esat=poly_esat, poly_te=poly_te,
+            ln_Ie=ln_Ie, V_te_region=V_te,
+            V_p_d2=V_p_d2, R_diff_min=R_diff_min, R_diff_vfl=R_diff_vfl,
+            R_diff_ion=R_diff_ion, R_diff_esat=R_diff_esat,
+            T_e_err=T_e_err, te_r2=te_r2, I_ion_sat_err=I_ion_err, ion_r2=ion_r2,
+            I_e_sat_err=I_e_sat_err, esat_r2=esat_r2,
+            I_ion_std=I_ion_std, snr_ion=snr_ion,
+            verhaeltnis_esat_ion=verhaeltnis, te_fit_bereich=te_bereich,
+            te_sensitivitaet=te_sens, flags=flags,
         )
 
     # ================================================================== #
-    #  Pipeline-Schritte – private Methoden
+    #  Darstellungsglättung (nur Plot)
     # ================================================================== #
 
     def _glaetten(self) -> np.ndarray:
-        """Schritt 1 – Ausgewählten Filter auf den Strom-Array anwenden."""
-        n  = len(self.I)
-        w  = self.savgol_window
-        dV = (self.V[-1] - self.V[0]) / max(n - 1, 1)
-
-        if dV == 0.0:
-            raise AnalysisError(
-                f"Alle Spannungswerte sind identisch (V = {self.V[0]:.4g} V). "
-                "Keine Analyse möglich — bitte Sweep-Daten prüfen."
-            )
-
+        n, I = len(self.I), self.I
         if self.filter_method == "none":
-            return self.I.copy()
-
-        w = _ungerade_fenster(w, n, self.savgol_polyorder)
-
-        if w * abs(dV) > 5.0 and self.filter_method not in ("none", "butterworth"):
-            warnings.warn(
-                f"Filterfenster w={w} × dV={dV:.3f} V = {w * abs(dV):.1f} V erscheint "
-                "zu breit für typische T_e-Werte (2–5 eV). "
-                "V_p kann systematisch verschoben sein. Fenster auf ≤ 31 reduzieren.",
-                stacklevel=3,
-            )
-
+            return I.copy()
+        w = _ungerade_fenster(self.win, n, self.savgol_polyorder)
         if self.filter_method == "savgol":
-            return savgol_filter(self.I, w, self.savgol_polyorder)
-
+            return savgol_filter(I, w, self.savgol_polyorder)
         if self.filter_method == "gaussian":
-            sigma = max(w / 6.0, 1.0)
-            return gaussian_filter1d(self.I, sigma=sigma, mode="reflect")
-
+            return gaussian_filter1d(I, sigma=max(w / 6.0, 1.0), mode="reflect")
         if self.filter_method == "moving":
-            return uniform_filter1d(self.I, size=w, mode="nearest")
-
+            return uniform_filter1d(I, size=w, mode="nearest")
         if self.filter_method == "median":
-            return median_filter(self.I, size=w, mode="reflect")
-
+            return median_filter(I, size=w, mode="reflect")
         if self.filter_method == "butterworth":
             fc = float(np.clip(2.0 / w, 1e-4, 0.99))
             b, a = butter(4, fc, btype="low")
-            return filtfilt(b, a, self.I)
-
+            return filtfilt(b, a, I)
         if self.filter_method == "spike_savgol":
-            I_ohne_spikes = median_filter(self.I, size=min(7, w), mode="reflect")
-            return savgol_filter(I_ohne_spikes, w, self.savgol_polyorder)
+            return savgol_filter(median_filter(I, size=min(7, w), mode="reflect"),
+                                 w, self.savgol_polyorder)
+        return I.copy()
 
-        return savgol_filter(self.I, w, self.savgol_polyorder)  # Fallback
+    # ================================================================== #
+    #  Schritt 0b — Leermessungs-Detektor
+    # ================================================================== #
 
-    def _schwebepotential_finden(self, I_s: np.ndarray) -> float:
-        """Schritt 2 – Schwebepotential: Spannung bei der der Nettostrom I = 0 ist."""
-        vorzeichen = np.sign(I_s)
-        durchgaenge = np.where(np.diff(vorzeichen) != 0)[0]
+    def _ist_leermessung(self) -> bool:
+        I = self.I
+        w = _ungerade_fenster(self.win, len(I), self.savgol_polyorder)
+        I_sm = savgol_filter(I, w, self.savgol_polyorder)
+        smooth_span = float(np.max(I_sm) - np.min(I_sm))
+        I_span = float(np.percentile(I, 98) - np.percentile(I, 2))
+        dI = self.dIdV
+        dI_mad = float(1.4826 * np.median(np.abs(dI - np.median(dI))))
+        bed1 = smooth_span < 10e-6 and (dI_mad == 0 or float(np.max(dI)) < 10 * dI_mad)
+        rest_std = float(np.std(I - I_sm))
+        bed2 = I_span < 10e-6 and smooth_span < 5 * rest_std
+        return bool(bed1 or bed2)
 
-        if len(durchgaenge) == 0:
-            raise AnalysisError(
-                "Kein Nulldurchgang in I(V) gefunden. "
-                "Sweep-Bereich erweitern, so dass Ionensättigung UND "
-                "Elektronensättigung erfasst werden."
-            )
+    def _leermessungs_ergebnis(self) -> LangmuirResults:
+        V, I = self.V, self.I
+        steigung = float(np.polyfit(V, I, 1)[0])
+        R_leck = (1.0 / steigung) if steigung != 0 else float("nan")
+        return LangmuirResults(
+            V_fl=float("nan"), V_p=float("nan"), T_e=float("nan"),
+            I_ion_sat=float("nan"), I_e_sat=float("nan"),
+            poly_ion=None, poly_esat=None, poly_te=None,
+            ln_Ie=np.array([]), V_te_region=np.array([]),
+            V_p_d2=None, R_diff_min=float("nan"),
+            flags=["LEERMESSUNG"], leermessung=True,
+            offset_strom=float(np.mean(I)), rms_rauschen=float(np.std(I)),
+            peak_to_peak=float(np.max(I) - np.min(I)), R_leck=R_leck,
+        )
 
-        v_mitte = 0.5 * (self.V[0] + self.V[-1])
-        idx = durchgaenge[np.argmin(np.abs(self.V[durchgaenge] - v_mitte))]
+    # ================================================================== #
+    #  Schritt 2 — V_p(d²I/dV²=0)
+    # ================================================================== #
 
-        dI = I_s[idx + 1] - I_s[idx]
-        dV = self.V[idx + 1] - self.V[idx]
-        if abs(dI) < 1e-15:
-            V_fl = float(self.V[idx])
-        else:
-            V_fl = float(self.V[idx] - I_s[idx] * (dV / dI))
-        return V_fl
-
-    def _plasmapotential_finden(self, dIdV: np.ndarray, V_fl: float) -> float:
-        """Schritt 4a – Plasmapotential über das Maximum von dI/dV (= Minimum R_diff)."""
-        maske = self.V >= V_fl
-        if maske.sum() < 3:
-            warnings.warn(
-                "V_fl liegt nahe an der Sweep-Grenze; V_p-Suche verwendet den gesamten Bereich.",
-                stacklevel=3,
-            )
-            maske = np.ones(len(self.V), dtype=bool)
-
-        if maske.sum() == 0:
-            raise AnalysisError(
-                "Keine Spannungspunkte ≥ V_fl für die V_p-Suche verfügbar."
-            )
-        lokaler_peak_idx = int(np.argmax(dIdV[maske]))
-        globaler_idx     = np.where(maske)[0][lokaler_peak_idx]
-        return float(self.V[globaler_idx])
-
-    def _plasmapotential_aus_d2(
-        self, d2IdV2: np.ndarray, V_fl: float, V_p_hinweis: float
-    ) -> Optional[float]:
-        """
-        Schritt 4b – Plasmapotential über den Nulldurchgang von d²I/dV².
-
-        Das Maximum von dI/dV entspricht dem Wendepunkt der Kennlinie, also
-        dem Nulldurchgang der 2. Ableitung (von + nach −). Dieser liefert ein
-        unabhängiges V_p, das mit der dI/dV-Maximum-Methode verglichen werden kann.
-
-        Rückgabe
-        --------
-        V_p aus d²I/dV²=0, oder None wenn kein geeigneter Durchgang gefunden wird.
-        """
-        maske = self.V >= V_fl
-        if maske.sum() < 3:
-            return None
-
-        V_m   = self.V[maske]
-        d2_m  = d2IdV2[maske]
-
-        # Nulldurchgänge von + nach − suchen (Maximum von dI/dV)
-        vorz = np.sign(d2_m)
-        wechsel = np.where(np.diff(vorz) < 0)[0]   # + → −
+    def _plasmapotential_aus_d2(self, d2, idx_vp: int) -> Optional[float]:
+        V = self.V
+        # Nulldurchgang (+→−) nahe idx_vp suchen
+        vorz = np.sign(d2)
+        wechsel = np.where(np.diff(vorz) < 0)[0]
         if len(wechsel) == 0:
-            # Als Rückfall: beliebiger Vorzeichenwechsel
             wechsel = np.where(np.diff(vorz) != 0)[0]
         if len(wechsel) == 0:
             return None
-
-        # Den Durchgang wählen, der dem dI/dV-Maximum am nächsten liegt
-        V_wechsel = V_m[wechsel]
-        idx_lokal = wechsel[int(np.argmin(np.abs(V_wechsel - V_p_hinweis)))]
-
-        # Lineare Interpolation des Nulldurchgangs
-        d2_0 = d2_m[idx_lokal]
-        d2_1 = d2_m[idx_lokal + 1]
-        v0   = V_m[idx_lokal]
-        v1   = V_m[idx_lokal + 1]
-        if d2_1 == d2_0:
+        idx = wechsel[int(np.argmin(np.abs(wechsel - idx_vp)))]
+        d0, d1 = d2[idx], d2[idx + 1]
+        v0, v1 = V[idx], V[idx + 1]
+        if d1 == d0:
             return float(v0)
-        V_p_d2 = v0 - d2_0 * (v1 - v0) / (d2_1 - d2_0)
-        return float(V_p_d2)
+        return float(v0 - d0 * (v1 - v0) / (d1 - d0))
 
-    def _r_diff_minimum(self, V_fl: float) -> float:
-        """Minimalen (positiven) differentiellen Widerstand im Bereich V ≥ V_fl bestimmen."""
-        if self.R_diff is None:
-            return float("nan")
-        maske = (self.V >= V_fl) & np.isfinite(self.R_diff) & (self.R_diff > 0)
-        if maske.sum() == 0:
-            return float("nan")
-        return float(np.nanmin(self.R_diff[maske]))
+    # ================================================================== #
+    #  Schritt 3 — Ionensättigung
+    # ================================================================== #
 
-    def _ionensaettigung_fitten(
-        self, I_s: np.ndarray, V_fl: float
-    ) -> Tuple[np.ndarray, float, float, float]:
-        """Schritt 5 – Ionensättigungsstrom über linearen Fit (mit R² und Fehler)."""
-        if self.ion_fit_range is None:
-            # Auto: untere ~40 % des Bereichs unter V_fl (tief im Ionenast,
-            # ohne den Elektronen-Einsatz nahe V_fl mitzufitten). Passt sich dem Sweep an.
-            spanne = V_fl - self.V.min()
-            v_min  = self.V.min()
-            v_max  = min(self.V.min() + 0.4 * spanne, V_fl - 2.0)
+    def _ionensaettigung(self, V_p, max_dI, idx_vp, flags):
+        """
+        Rückgabe: (poly_ion|None, I_ion_mean, I_ion_std, ion_r2, I_e, hat_ionsat)
+        """
+        V, I = self.V, self.I
+        v_ion_cap = min(V_p - 0.4, -0.3)
+
+        # Existenzprüfung
+        flach = (V < v_ion_cap) & (np.abs(self.dIdV) < 0.05 * max_dI)
+        existiert = (int(flach.sum()) >= 5) and (V[0] < V_p - 0.4)
+
+        if not existiert:
+            flags.append("KEINE_IONSAT")
+            return None, float("nan"), float("nan"), float("nan"), I.copy(), False
+
+        # Fit-Bereich [V[0], V_last_flat]
+        if self.ion_fit_range is not None:
+            lo, hi = self.ion_fit_range
+            maske = (V >= max(lo, V[0])) & (V <= min(hi, v_ion_cap))
+            if maske.sum() < 5:
+                maske = (V <= V[np.where(flach)[0].max()])
         else:
-            v_min, v_max = self.ion_fit_range
-            v_min = max(v_min, self.V.min())
-            v_max = min(v_max, V_fl - 2.0, self.V.max())
-        if v_max <= v_min:
-            v_max = self.V.min() + 0.2 * (self.V.max() - self.V.min())
+            v_last_flat = float(V[np.where(flach)[0].max()])
+            maske = (V >= V[0]) & (V <= v_last_flat)
 
-        if (v_max - v_min) < 5.0:
-            warnings.warn(
-                f"Ionensättigungs-Fit-Bereich sehr klein: {v_max - v_min:.1f} V "
-                f"(von {v_min:.1f} bis {v_max:.1f} V). "
-                "Sweep-Bereich ggf. zu eng oder ion_fit_range anpassen. "
-                "Ionensättigungsstrom könnte ungenau sein.",
-                stacklevel=3,
-            )
+        V_reg, I_reg = V[maske], I[maske]
+        spanne = float(V_reg.max() - V_reg.min()) if V_reg.size else 0.0
 
-        maske = (self.V >= v_min) & (self.V <= v_max)
-        if maske.sum() < 3:
-            maske = np.zeros(len(self.V), dtype=bool)
-            maske[: min(10, len(self.V))] = True
+        if spanne >= 1.0 and V_reg.size >= 10:
+            poly_ion, ion_r2, _m, _b, _cov = linfit_mit_unsicherheit(V_reg, I_reg)
+            I_ion_fit = np.polyval(poly_ion, V)
+            I_ion_std = float(np.std(I_reg - np.polyval(poly_ion, V_reg)))
+        else:
+            I_ion_mean_val = float(np.mean(I_reg))
+            poly_ion = np.array([0.0, I_ion_mean_val])
+            ion_r2 = float("nan")
+            I_ion_fit = np.full_like(V, I_ion_mean_val)
+            I_ion_std = float(np.std(I_reg))
+            flags.append("KURZE_IONSAT")
 
-        poly_ion, r2, _m_err, _b_err, cov = linfit_mit_unsicherheit(
-            self.V[maske], I_s[maske])
-        I_ion_bei_Vfl = float(np.polyval(poly_ion, V_fl))
-        I_ion_err     = _wert_unsicherheit_bei(V_fl, cov)
-        return poly_ion, I_ion_bei_Vfl, r2, I_ion_err
+        I_ion_mean = float(np.mean(I_reg))
+        I_e = I - I_ion_fit
 
-    def _elektronentemperatur_fitten(
-        self,
-        I_electron: np.ndarray,
-        V_fl: float,
-        V_p: float,
-    ) -> Tuple[np.ndarray, float, float, float, np.ndarray, np.ndarray, Tuple[float, float]]:
-        """
-        Schritt 6 – Elektronentemperatur aus der Steigung von ln(I_e).
+        # Qualitätsflags
+        if I_ion_mean > 0:
+            flags.append("OFFSET>0")
+        elif I_ion_std > 0:
+            snr = abs(I_ion_mean) / I_ion_std
+            if snr < 1.0:
+                flags.append("ION_SNR<1")
+            elif snr < 10.0:
+                flags.append("ION_SNR_NIEDRIG")
 
-        Im Maxwell'schen Übergangsbereich:
-            ln(I_e) = V / T_e + const  ⟹  T_e = 1 / Steigung
+        return poly_ion, I_ion_mean, I_ion_std, ion_r2, I_e, True
 
-        Der Fit-Bereich ist entweder manuell (te_fit_range) oder automatisch [V_fl, V_p].
-        """
-        # Fit-Grenzen bestimmen
+    # ================================================================== #
+    #  Schritt 4 — Schwebepotential (robust)
+    # ================================================================== #
+
+    def _schwebepotential(self, I, V_p, flags) -> float:
+        V = self.V
+        bereich = V <= V_p
+        Iv, Vv = I[bereich], V[bereich]
+        if len(Iv) < 2:
+            flags.append("KEIN_V_FL")
+            return float("nan")
+
+        vorz = np.sign(Iv)
+        idxs = np.where(np.diff(vorz) != 0)[0]
+
+        if len(idxs) == 0:
+            flags.append("KEIN_V_FL")
+            return float("nan")
+
+        def interp(i):
+            dI = Iv[i + 1] - Iv[i]
+            dV = Vv[i + 1] - Vv[i]
+            return float(Vv[i]) if abs(dI) < 1e-18 else float(Vv[i] - Iv[i] * dV / dI)
+
+        if len(idxs) == 1:
+            return interp(idxs[0])
+
+        v_zcs = np.array([interp(i) for i in idxs])
+        span_zc = float(v_zcs.max() - v_zcs.min())
+
+        if span_zc <= 0.15:
+            flags.append(f"MULTI_ZC({len(idxs)})")
+            v_med = float(np.median(v_zcs))
+            br = max(0.02, 1.5 * self.dV)
+            m = (Vv >= v_med - br) & (Vv <= v_med + br)
+            if m.sum() >= 2 and (Vv[m].max() - Vv[m].min()) > 0:
+                poly = np.polyfit(Vv[m], Iv[m], 1)
+                if poly[0] != 0:
+                    return float(-poly[1] / poly[0])
+            return v_med
+
+        # Rauschdurchgänge: letzten Durchgang nehmen (höchstes V), nie den Median
+        flags.append(f"RAUSCH_ZC({len(idxs)})")
+        return interp(idxs[-1])
+
+    # ================================================================== #
+    #  Schritt 5 — Elektronentemperatur
+    # ================================================================== #
+
+    def _elektronentemperatur(self, I_e, V_fl, V_p, idx_vp, max_dI,
+                              I_ion_std, hat_ionsat, flags):
+        V = self.V
+        rausch_zc = any(f.startswith("RAUSCH_ZC") for f in flags)
+        ion_snr_schlecht = ("ION_SNR<1" in flags)
+
+        # Fit-Basis und untere Grenze bestimmen
         if self.te_fit_range is not None:
-            te_min, te_max = self.te_fit_range
-            # auf sinnvolle Grenzen klemmen
-            te_min = max(te_min, self.V.min())
-            te_max = min(te_max, self.V.max())
-        else:
-            te_min, te_max = V_fl, V_p
+            base = self.te_fit_range[0]
+            span = self.te_fit_range[1] - self.te_fit_range[0]
+            v_lo = self.te_fit_range[0]
+            frac_main = 1.0
+        elif np.isfinite(V_fl) and not rausch_zc:
+            base, span = V_fl, (V_p - V_fl)
+            v_lo = base + 0.05 * span
+            frac_main = 0.65
+        elif hat_ionsat:
+            # von idx_vp rückwärts
+            k = 5 if (rausch_zc or ion_snr_schlecht) else 4
+            thr_walk = max(k * I_ion_std, 1e-6) if np.isfinite(I_ion_std) else 1e-6
+            i = idx_vp
+            while i > 0 and I_e[i] > thr_walk and self.dIdV[i] > 0.01 * max_dI:
+                i -= 1
+            v_lo = float(V[i])
+            base, span = v_lo, (V_p - v_lo)
+            frac_main = 0.65
+        else:  # KEINE_IONSAT
+            base, span = V[0], (V_p - V[0])
+            v_lo = base + 0.15 * span
+            frac_main = 0.65
 
-        if te_max <= te_min:
-            raise AnalysisError(
-                f"Ungültiger T_e-Fit-Bereich [{te_min:.2f}, {te_max:.2f}] V "
-                "(obere Grenze ≤ untere Grenze)."
-            )
+        if span <= 0:
+            flags.append("TE_FIT_UNGUELTIG")
+            return (None, float("nan"), float("nan"), float("nan"),
+                    np.array([]), np.array([]), None, None)
 
-        maske = (
-            (self.V >= te_min) &
-            (self.V <= te_max) &
-            (I_electron > self.noise_floor)
-        )
+        thr = max(1e-14, 3.0 * I_ion_std) if np.isfinite(I_ion_std) else 1e-14
 
+        def fit_frac(frac):
+            v_hi = base + frac * span if self.te_fit_range is None else self.te_fit_range[1]
+            return self._te_fit(I_e, v_lo, v_hi, thr)
+
+        haupt = fit_frac(frac_main)
+        if haupt is None:
+            flags.append("TE_FIT_FEHLT")
+            return (None, float("nan"), float("nan"), float("nan"),
+                    np.array([]), np.array([]), None, None)
+        poly_te, T_e, T_e_err, te_r2, ln_Ie, V_te, v_hi = haupt
+
+        if np.isfinite(te_r2) and te_r2 < 0.97:
+            flags.append("TE_R2_NIEDRIG")
+
+        # Intervall-Sensitivität 55/65/75 %
+        sens = {}
+        for frac in (0.55, 0.65, 0.75):
+            r = self._te_fit(I_e, v_lo, base + frac * span, thr)
+            sens[int(frac * 100)] = (r[1] if r is not None else float("nan"))
+
+        return (poly_te, T_e, T_e_err, te_r2, ln_Ie, V_te,
+                (float(v_lo), float(v_hi)), sens)
+
+    def _te_fit(self, I_e, v_lo, v_hi, thr):
+        """Linearer ln(I_e)-Fit über [v_lo, v_hi]. Rückgabe None wenn unmöglich."""
+        V = self.V
+        if v_hi <= v_lo:
+            return None
+        maske = (V >= v_lo) & (V <= v_hi) & (I_e > thr)
+        if maske.sum() < 5:
+            maske = (V >= v_lo) & (V <= v_hi) & (I_e > 1e-14)
         if maske.sum() < 4:
-            raise AnalysisError(
-                f"Nur {int(maske.sum())} verwendbare Punkte im T_e-Fit-Bereich "
-                f"[{te_min:.2f}, {te_max:.2f}] V. "
-                "Mögliche Ursachen: V_fl ≈ V_p (schmaler Übergang), falscher "
-                "Ionenfit-Bereich, zu hohe Rauschgrenze oder unzureichende Bias-Abdeckung."
-            )
+            return None
+        ln_Ie = np.log(I_e[maske])
+        V_reg = V[maske]
+        poly_te, te_r2, se_m, _b, _cov = linfit_mit_unsicherheit(V_reg, ln_Ie)
+        s = poly_te[0]
+        if s <= 0:
+            return None
+        T_e = 1.0 / s
+        T_e_err = se_m / (s ** 2) if np.isfinite(se_m) else float("nan")
+        return poly_te, float(T_e), float(T_e_err), float(te_r2), ln_Ie, V_reg, float(v_hi)
 
-        ln_Ie     = np.log(I_electron[maske])
-        V_bereich = self.V[maske]
-        poly_te, te_r2, steigung_err, _b_err, _cov = linfit_mit_unsicherheit(
-            V_bereich, ln_Ie)
-        steigung = poly_te[0]
+    # ================================================================== #
+    #  Schritt 6 — Elektronensättigung (lokal nach dem Knie)
+    # ================================================================== #
 
-        if steigung <= 0.0:
-            raise AnalysisError(
-                f"Nicht-physikalische T_e-Steigung {steigung:.4g} V⁻¹ (muss > 0 sein). "
-                "Prüfen ob der Ionenfit-Bereich im reinen Ionensättigungsplateau liegt "
-                "und nicht den Übergangsbereich einschließt."
-            )
+    def _elektronensaettigung(self, I, V_p, idx_vp, max_dI, flags):
+        V, dI = self.V, self.dIdV
+        if "V_P_AM_RAND" in flags:
+            flags.append("KEINE_ESAT")
+            return None, float("nan"), float("nan"), float("nan")
 
-        T_e = 1.0 / steigung
-        # Fehlerfortpflanzung: T_e = 1/s  ⟹  dT_e = ds / s²
-        T_e_err = steigung_err / (steigung ** 2) if np.isfinite(steigung_err) else float("nan")
-        return (poly_te, float(T_e), float(T_e_err), float(te_r2),
-                ln_Ie, V_bereich, (float(te_min), float(te_max)))
+        # Dynamischer Start: erster Punkt nach idx_vp mit dI < 0.05*max_dI
+        nach = np.arange(idx_vp + 1, len(V))
+        start_idx = None
+        for i in nach:
+            if dI[i] < 0.05 * max_dI:
+                start_idx = i
+                break
+        if start_idx is None:
+            # Fallback: dI < 0.10*max_dI, sofern >=10 Punkte dahinter
+            for i in nach:
+                if dI[i] < 0.10 * max_dI and (len(V) - i) >= 10:
+                    start_idx = i
+                    break
+        if start_idx is None:
+            flags.append("KEINE_ESAT")
+            return None, float("nan"), float("nan"), float("nan")
 
-    def _elektronensaettigung_fitten(
-        self, I_s: np.ndarray, V_p: float
-    ) -> Tuple[Optional[np.ndarray], float, float, float]:
-        """Schritt 7 – Elektronensättigungsstrom mit Scheidenexpansions-Korrektur."""
-        maske = self.V > V_p
+        V_es_start = float(V[start_idx])
+        maske = (V >= V_es_start) & (V <= min(V.max(), V_es_start + 20.0))
         if maske.sum() < 3:
-            warnings.warn(
-                "Weniger als 3 Datenpunkte oberhalb von V_p; I_e_sat wird als I(V_p) genommen.",
-                stacklevel=3,
-            )
-            idx_vp = int(np.argmin(np.abs(self.V - V_p)))
-            return None, float(I_s[idx_vp]), float("nan"), float("nan")
+            flags.append("KEINE_ESAT")
+            return None, float("nan"), float("nan"), float("nan")
 
-        poly_esat, r2, _m_err, _b_err, cov = linfit_mit_unsicherheit(
-            self.V[maske], I_s[maske])
-        I_e_sat   = float(np.polyval(poly_esat, V_p))
-        I_e_err   = _wert_unsicherheit_bei(V_p, cov)
-        return poly_esat, I_e_sat, r2, I_e_err
+        spanne = float(V[maske].max() - V[maske].min())
+        if spanne < 5.0:
+            flags.append("KURZE_ESAT")
+
+        poly_esat, esat_r2, _m, _b, cov = linfit_mit_unsicherheit(V[maske], I[maske])
+        I_e_sat = float(np.polyval(poly_esat, V_p))
+        I_e_err = _wert_unsicherheit_bei(V_p, cov)
+        return poly_esat, I_e_sat, esat_r2, I_e_err
+
+    # ================================================================== #
+    #  Schritt 7 — R_diff bei V_fl
+    # ================================================================== #
+
+    def _r_diff_bei_vfl(self, I, V_fl) -> float:
+        if not np.isfinite(V_fl):
+            return float("nan")
+        V = self.V
+        br = max(0.05, 3.0 * self.dV)
+        m = (V >= V_fl - br) & (V <= V_fl + br)
+        if m.sum() < 2 or (V[m].max() - V[m].min()) <= 0:
+            return float("nan")
+        slope = np.polyfit(V[m], I[m], 1)[0]
+        return float(1.0 / slope) if slope > 0 else float("nan")
+
+
+def _poly_cov(poly_ion) -> np.ndarray:
+    """Platzhalter-Kovarianz (nan), falls ein Fit keine mitliefert."""
+    return np.full((2, 2), np.nan)
 
 
 # ====================================================================== #
-#  Plasmadichte nach Bohm-Kriterium
+#  Plasmadichte nach Bohm-Kriterium  (unverändert)
 # ====================================================================== #
 
-_U_KG = 1.66054e-27   # atomare Masseneinheit in kg
-_E    = 1.60218e-19   # Elementarladung in C
+_U_KG = 1.66054e-27
+_E    = 1.60218e-19
 
-# Ionenmassen typischer Arbeitsgase in kg
 IONENMASSEN: dict[str, float] = {
+    "Xenon":       131.293 * _U_KG,
+    "Krypton":      83.798 * _U_KG,
     "Argon":        39.948 * _U_KG,
     "Helium":        4.003 * _U_KG,
     "Neon":         20.180 * _U_KG,
-    "Stickstoff":   28.014 * _U_KG,   # N₂ (Molekül)
-    "Wasserstoff":   2.016 * _U_KG,   # H₂ (Molekül)
-    "Sauerstoff":   32.000 * _U_KG,   # O₂ (Molekül)
-    "Krypton":      83.798 * _U_KG,
-    "Xenon":       131.293 * _U_KG,
+    "Stickstoff":   28.014 * _U_KG,
+    "Wasserstoff":   2.016 * _U_KG,
+    "Sauerstoff":   32.000 * _U_KG,
 }
 
 
 @dataclass
 class PlasmadichteErgebnis:
-    """Ergebnis der Plasmadichte-Berechnung nach Bohm-Kriterium."""
-    n_e_m3:    float   # Plasmadichte in m⁻³
-    n_e_cm3:   float   # Plasmadichte in cm⁻³
-    v_bohm:    float   # Bohm-Geschwindigkeit in m/s
-    I_ion_sat: float   # verwendeter Ionensättigungsstrom (A, negativ)
-    T_e_eV:    float   # verwendete Elektronentemperatur (eV)
-    A_m2:      float   # verwendete Sondenoberfläche (m²)
-    m_i_kg:    float   # verwendete Ionenmasse (kg)
-    gas:       str     # Gasbezeichnung
-    n_e_err_m3:    float = float("nan")   # Unsicherheit von n_e (m⁻³)
-    n_e_aus_esat_m3: float = float("nan") # Vergleichsdichte aus I_e_sat (m⁻³)
+    n_e_m3:    float
+    n_e_cm3:   float
+    v_bohm:    float
+    I_ion_sat: float
+    T_e_eV:    float
+    A_m2:      float
+    m_i_kg:    float
+    gas:       str
+    n_e_err_m3:      float = float("nan")
+    n_e_aus_esat_m3: float = float("nan")
 
     def zusammenfassung(self) -> str:
-        zeilen = [
-            f"n_e  = {self.n_e_m3:.4e} m⁻³",
-        ]
+        zeilen = [f"n_e  = {self.n_e_m3:.4e} m⁻³"]
         if np.isfinite(self.n_e_err_m3):
             zeilen.append(f"       ± {self.n_e_err_m3:.2e} m⁻³")
-        zeilen += [
-            f"n_e  = {self.n_e_cm3:.4e} cm⁻³",
-            f"v_Bohm = {self.v_bohm:.0f} m/s",
-        ]
+        zeilen += [f"n_e  = {self.n_e_cm3:.4e} cm⁻³", f"v_Bohm = {self.v_bohm:.0f} m/s"]
         if np.isfinite(self.n_e_aus_esat_m3):
             zeilen.append(f"n_e(I_e_sat) = {self.n_e_aus_esat_m3:.4e} m⁻³  (Quercheck)")
-        zeilen += [
-            f"Gas:   {self.gas}",
-            f"T_e:   {self.T_e_eV:.2f} eV",
-            f"I_ion: {self.I_ion_sat * 1e3:.4g} mA",
-            f"A:     {self.A_m2 * 1e6:.4g} mm²",
-        ]
+        zeilen += [f"Gas:   {self.gas}", f"T_e:   {self.T_e_eV:.2f} eV",
+                   f"I_ion: {formatiere_strom(self.I_ion_sat, komma=False)}",
+                   f"A:     {self.A_m2 * 1e6:.4g} mm²"]
         return "\n".join(zeilen)
 
 
-def berechne_plasmadichte(
-    results:   "LangmuirResults",
-    A_mm2:     float,
-    gas:       str   = "Argon",
-    m_i_amu:   float | None = None,
-) -> PlasmadichteErgebnis:
-    """
-    Plasmadichte nach Bohm-Kriterium berechnen.
-
-    n_e = |I_ion_sat| / (0.61 · e · A · v_Bohm),   v_Bohm = sqrt(e · T_e_eV / m_i)
-
-    Zusätzlich wird – falls Unsicherheiten vorliegen – der Fehler von n_e über
-    Fehlerfortpflanzung bestimmt und eine Vergleichsdichte aus I_e_sat berechnet:
-        n_e(I_e_sat) = I_e_sat / (0.25 · e · A · v_e_mittel),
-        v_e_mittel   = sqrt(8 · e · T_e / (π · m_e))
-
-    Parameter
-    ----------
-    results  : LangmuirResults  Analyseergebnis (braucht T_e und I_ion_sat)
-    A_mm2    : float             Sondenoberfläche in mm²
-    gas      : str               Gasbezeichnung (Schlüssel in IONENMASSEN)
-    m_i_amu  : float | None      Manuelle Ionenmasse in amu (überschreibt gas)
-    """
+def berechne_plasmadichte(results, A_mm2, gas="Xenon", m_i_amu=None):
     if A_mm2 <= 0:
         raise ValueError(f"Sondenoberfläche muss > 0 mm² sein, erhalten: {A_mm2}")
-    if results.T_e <= 0:
+    if not np.isfinite(results.T_e) or results.T_e <= 0:
         raise ValueError(f"Elektronentemperatur muss > 0 eV sein, erhalten: {results.T_e}")
+    if not np.isfinite(results.I_ion_sat):
+        raise ValueError("Kein gültiger Ionensättigungsstrom (I_ion_sat = NaN) — "
+                         "keine Ionensättigung erfasst. n_e nicht bestimmbar.")
 
     A_m2 = A_mm2 * 1e-6
-
     if m_i_amu is not None:
         m_i = m_i_amu * _U_KG
         gas_name = f"Manuell ({m_i_amu:.3g} amu)"
     else:
         if gas not in IONENMASSEN:
-            raise ValueError(
-                f"Unbekanntes Gas '{gas}'. Verfügbar: {list(IONENMASSEN.keys())}"
-            )
+            raise ValueError(f"Unbekanntes Gas '{gas}'. Verfügbar: {list(IONENMASSEN.keys())}")
         m_i = IONENMASSEN[gas]
         gas_name = gas
 
     v_bohm = np.sqrt(_E * results.T_e / m_i)
-    n_e    = abs(results.I_ion_sat) / (0.61 * _E * A_m2 * v_bohm)
+    n_e = abs(results.I_ion_sat) / (0.61 * _E * A_m2 * v_bohm)
 
-    # Fehlerfortpflanzung: n_e ∝ |I_ion_sat| · T_e^(−1/2)
-    #   (Δn/n)² = (ΔI/I)² + (½ ΔT_e/T_e)²
     n_e_err = float("nan")
     if np.isfinite(results.I_ion_sat_err) and results.I_ion_sat != 0:
-        rel_I  = abs(results.I_ion_sat_err / results.I_ion_sat)
+        rel_I = abs(results.I_ion_sat_err / results.I_ion_sat)
         rel_Te = abs(results.T_e_err / results.T_e) if np.isfinite(results.T_e_err) else 0.0
-        rel    = np.sqrt(rel_I ** 2 + (0.5 * rel_Te) ** 2)
-        n_e_err = float(n_e * rel)
+        n_e_err = float(n_e * np.sqrt(rel_I ** 2 + (0.5 * rel_Te) ** 2))
 
-    # Vergleichsdichte aus dem Elektronensättigungsstrom
-    _M_E = 9.10938e-31  # Elektronenmasse (kg)
+    _M_E = 9.10938e-31
     n_e_esat = float("nan")
     if np.isfinite(results.I_e_sat) and results.I_e_sat > 0:
-        v_e_mittel = np.sqrt(8.0 * _E * results.T_e / (np.pi * _M_E))
-        n_e_esat   = float(results.I_e_sat / (0.25 * _E * A_m2 * v_e_mittel))
+        v_e = np.sqrt(8.0 * _E * results.T_e / (np.pi * _M_E))
+        n_e_esat = float(results.I_e_sat / (0.25 * _E * A_m2 * v_e))
 
     return PlasmadichteErgebnis(
-        n_e_m3    = float(n_e),
-        n_e_cm3   = float(n_e * 1e-6),
-        v_bohm    = float(v_bohm),
-        I_ion_sat = results.I_ion_sat,
-        T_e_eV    = results.T_e,
-        A_m2      = A_m2,
-        m_i_kg    = m_i,
-        gas       = gas_name,
-        n_e_err_m3     = n_e_err,
-        n_e_aus_esat_m3 = n_e_esat,
-    )
+        n_e_m3=float(n_e), n_e_cm3=float(n_e * 1e-6), v_bohm=float(v_bohm),
+        I_ion_sat=results.I_ion_sat, T_e_eV=results.T_e, A_m2=A_m2, m_i_kg=m_i,
+        gas=gas_name, n_e_err_m3=n_e_err, n_e_aus_esat_m3=n_e_esat)
 
 
 # ====================================================================== #
-#  Plausibilitätsprüfung
+#  Zusätzliche Plausibilitätsprüfung (ergänzt die Analyse-Flags)
 # ====================================================================== #
 
 def plausibilitaet_pruefen(res: "LangmuirResults") -> list[str]:
-    """
-    Physikalische Plausibilitätsprüfung eines Analyseergebnisses.
-
-    Gibt eine Liste von Warntexten zurück (leer = unauffällig). Diese Funktion
-    **korrigiert nichts** und verändert die Physik nicht — sie macht nur sichtbar,
-    wenn das Ergebnis Anzeichen gebrochener Annahmen trägt, damit der Mensch
-    entscheiden kann. Hintergrund: Fits können einen hohen R² liefern und trotzdem
-    physikalisch falsch sein (z. B. wenn V_p auf einem steilen Einschalt-Peak von
-    dI/dV sitzt statt am wahren Plasmapotential).
-
-    Die Schwellen sind bewusst konservativ und als grobe Richtwerte gedacht:
-      • I_ion_sat ≥ 0        → keine echte Ionensättigung erfasst (unphysikalisch)
-      • R²(ln I_e) < 0.9     → T_e-Fit unsicher (nicht-Maxwellsch / Störung / Bereich)
-      • V_p − V_fl < 1 V     → sehr schmaler Übergang → T_e evtl. unterschätzt
-      • T_e < 0.3 oder > 15 eV → außerhalb typischer Laborwerte
-      • |V_p(dIdV) − V_p(d²)| groß → V_p-Bestimmung uneindeutig
-    """
+    """Physikalische Zusatzprüfung. Gibt Hinweise zurück, korrigiert nichts.
+    Die primären Flags setzt bereits analyze(); dies ergänzt physikalische Sanity-Checks."""
     hinweise: list[str] = []
-
-    if res.I_ion_sat >= 0:
-        hinweise.append(
-            f"I_ion_sat ist nicht negativ ({res.I_ion_sat * 1e3:.3g} mA) — es wurde "
-            "keine echte Ionensättigung erfasst; eine daraus bestimmte Plasmadichte "
-            "n_e ist unzuverlässig."
-        )
-
+    if res.leermessung:
+        return hinweise
+    if np.isfinite(res.I_ion_sat) and res.I_ion_sat >= 0:
+        hinweise.append(f"I_ion_sat nicht negativ ({formatiere_strom(res.I_ion_sat, komma=False)}) "
+                        "— keine echte Ionensättigung; n_e unzuverlässig.")
     if np.isfinite(res.te_r2) and res.te_r2 < 0.9:
-        hinweise.append(
-            f"ln(I_e)-Fit R² = {res.te_r2:.3f} < 0.9 — T_e unsicher "
-            "(möglich: nicht-Maxwellsche Verteilung, RF-Störung oder ungünstiger Fit-Bereich)."
-        )
-
-    fenster = res.V_p - res.V_fl
-    if fenster < 1.0:
-        hinweise.append(
-            f"Übergangsbereich V_p − V_fl = {fenster:.2f} V ist sehr schmal — T_e "
-            "wird dadurch leicht unterschätzt (V_p liegt womöglich auf einem steilen "
-            "Einschalt-Peak von dI/dV, nicht am wahren Plasmapotential)."
-        )
-
-    if res.T_e < 0.3:
-        hinweise.append(
-            f"T_e = {res.T_e:.2f} eV ist ungewöhnlich niedrig (< 0.3 eV) — physikalische "
-            "Plausibilität prüfen (häufig Folge eines zu schmalen Übergangsbereichs)."
-        )
-    elif res.T_e > 15.0:
-        hinweise.append(
-            f"T_e = {res.T_e:.2f} eV ist ungewöhnlich hoch (> 15 eV) — meist ein Zeichen "
-            "für verrauschte oder gestörte Daten."
-        )
-
-    if res.V_p_d2 is not None:
+        hinweise.append(f"ln(I_e)-Fit R² = {res.te_r2:.3f} < 0.9 — T_e unsicher.")
+    if np.isfinite(res.V_p) and np.isfinite(res.V_fl):
+        fenster = res.V_p - res.V_fl
+        if fenster < 1.0:
+            hinweise.append(f"Übergangsbereich V_p − V_fl = {fenster:.2f} V sehr schmal — "
+                            "T_e evtl. unterschätzt.")
+    if np.isfinite(res.T_e):
+        if res.T_e < 0.3:
+            hinweise.append(f"T_e = {res.T_e:.2f} eV ungewöhnlich niedrig (< 0.3 eV).")
+        elif res.T_e > 15.0:
+            hinweise.append(f"T_e = {res.T_e:.2f} eV ungewöhnlich hoch (> 15 eV).")
+    if res.V_p_d2 is not None and np.isfinite(res.V_p):
         diff = abs(res.V_p - res.V_p_d2)
+        fenster = (res.V_p - res.V_fl) if np.isfinite(res.V_fl) else 0.0
         if diff > max(1.0, 0.5 * max(fenster, 0.0)):
-            hinweise.append(
-                f"V_p aus max(dI/dV) = {res.V_p:.2f} V und aus d²I/dV² = 0 = "
-                f"{res.V_p_d2:.2f} V weichen um {diff:.2f} V ab — V_p-Bestimmung uneindeutig."
-            )
-
+            hinweise.append(f"V_p(dI/dV)={res.V_p:.2f} V vs. V_p(d²)={res.V_p_d2:.2f} V "
+                            f"weichen um {diff:.2f} V ab.")
     return hinweise
-

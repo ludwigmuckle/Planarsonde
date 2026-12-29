@@ -1,8 +1,74 @@
-# Code-Erklärung — Langmuir-Analyse-Tool (v2)
+# Code-Erklärung — Langmuir-Analyse-Tool (v3)
 
 Diese Datei erklärt **Aufbau, Methoden und physikalischen Hintergrund** des
 Analyse-Tools. Sie ist als Grundlage für einen schriftlichen Bericht gedacht:
 jeder Abschnitt lässt sich eigenständig lesen und paraphrasieren.
+
+> **Hinweis zum Stand (v3):** Abschnitt 0 unten beschreibt die **aktuelle**
+> Auswerte-Pipeline und hat Vorrang. Die physikalischen Hintergründe in den
+> Abschnitten 2 ff. gelten unverändert; wo ältere Abschnitte abweichende
+> Pipeline-Details nennen (z. B. „Glättung vor V_fl", fester Ionenfit-Bereich),
+> ist Abschnitt 0 maßgeblich.
+
+---
+
+## 0. Aktuelle Auswerte-Pipeline (v3) & Qualitäts-Flags
+
+Verarbeitet werden **reine Hin-Sweeps** (ΔV > 0). Grundprinzip: **keine
+Doppelglättung** — die Ableitungen und alle Fits arbeiten auf den **Rohdaten**.
+
+**Reihenfolge (`LangmuirAnalyzer.analyze`):**
+1. **Ableitungen** `dI/dV`, `d²I/dV²` per Savitzky-Golay **direkt auf den Rohdaten**
+   (`savgol_filter(I_roh, win, polyorder=3, deriv=1/2, delta=dV)`). Vorglätten von
+   `I(V)` erzeugt am Übergang einen Unterschwinger und verschiebt `V_fl` (+60–70 mV)
+   — daher bewusst vermieden. Das Fenster ist **spannungsadaptiv**:
+   `win = round(0,40 V / dV)`, ungerade, geklemmt auf `[5, (N//5)|1]`.
+2. **Leermessungs-Detektor** (Stufe 0): Bei fehlendem Plasmasignal (flache,
+   rauschbegrenzte Kennlinie) werden die Plasma-Fits übersprungen
+   (`V_fl=V_p=T_e=I_e_sat=NaN`), Flag `LEERMESSUNG` gesetzt und stattdessen
+   Offsetstrom, RMS-Rauschen, Peak-to-Peak sowie Leckwiderstand `R_leck` (globaler
+   Linearfit) ausgegeben.
+3. **Plasmapotential** `V_p = argmax(dI/dV)`, `R_diff_min = 1/max(dI/dV)`; zusätzlich
+   `V_p` aus dem Nulldurchgang von `d²I/dV²`. Rand-Check → Flag `V_P_AM_RAND`.
+4. **Ionensättigung** mit **Existenzprüfung**: nur gültig, wenn unterhalb
+   `v_ion_cap = min(V_p−0,4, −0,3)` genügend flache Punkte liegen und der Sweep
+   negativ genug beginnt. Sonst `I_ion = NaN`, Flag `KEINE_IONSAT`, **keine**
+   Subtraktion. Sonst linearer Fit (bzw. Mittelwert bei kurzem Ast → `KURZE_IONSAT`);
+   `I_e = I_roh − I_ion(V)`. Qualität: `OFFSET>0`, `ION_SNR<1`, `ION_SNR_NIEDRIG`.
+5. **Schwebepotential** `V_fl` robust: 0 Durchgänge → `NaN` + `KEIN_V_FL`;
+   1 → Interpolation; Cluster (eng) → lokaler Fit + `MULTI_ZC(n)`; viele
+   Rauschdurchgänge → letzter Durchgang + `RAUSCH_ZC(n)`.
+6. **Elektronentemperatur** `T_e` aus der `ln(I_e)`-Steigung, Fit **nur auf 5–65 %**
+   des Übergangs `[V_fl, V_p]` (vermeidet Abkrümmung nahe `V_p`). Fallbacks bei
+   fehlendem `V_fl`/Rauschen/ohne Ionenast. `R² < 0,97` → `TE_R2_NIEDRIG`.
+   Zusätzlich **Intervall-Sensitivität** (T_e bei 55/65/75 % Obergrenze).
+7. **Elektronensättigung** `I_e_sat`: lokaler Fit **nach dem Knie** (ab `dI/dV`
+   unter 5 % des Maximums), begrenzt auf 20 V, auf `V_p` extrapoliert. Flags
+   `KEINE_ESAT` / `KURZE_ESAT`.
+8. **Differentieller Widerstand**: `R_diff(V)=1/(dI/dV)`, maskiert wo
+   `dI/dV ≤ 3·σ_dI`. Ausgegeben: `R_diff_min` (bei `V_p`), `R_diff(V_fl)`,
+   `R_diff_ion = 1/m_ion`, `R_diff_esat = 1/m_esat`.
+
+**Qualitäts-Flags** erscheinen im Ergebnisblock, im Protokoll und im CSV-Export:
+
+| Flag | Bedeutung |
+|---|---|
+| `LEERMESSUNG` | kein Plasmasignal; nur Offset/Rausch/Leckwiderstand |
+| `KEINE_IONSAT` | keine Ionensättigung erfasst → `I_ion`/`n_e` nicht bestimmbar |
+| `KURZE_IONSAT` | Ionenast zu kurz → Mittelwert statt Fit |
+| `OFFSET>0` / `ION_SNR<1` / `ION_SNR_NIEDRIG` | Ionenstrom positiv bzw. rauschdominiert |
+| `KEIN_V_FL` | kein Nulldurchgang (z. B. Sweep ab 0 V oder positiver Offset) |
+| `MULTI_ZC(n)` / `RAUSCH_ZC(n)` | mehrere/verrauschte Nulldurchgänge bei `V_fl` |
+| `V_P_AM_RAND` | `V_p` am Sweep-Rand (z. B. Zoom-Sweep) |
+| `TE_R2_NIEDRIG` | `ln(I_e)`-Fit `R² < 0,97` |
+| `KEINE_ESAT` / `KURZE_ESAT` | Elektronensättigung nicht/zu kurz erfasst |
+
+Grundsatz: **problematische Fälle liefern NaN + Flag statt scheinbar gültiger
+Zahlen.** Einheiten werden konsistent formatiert (Strom < 0,1 mA in µA,
+Widerstand < 1 kΩ in Ω).
+
+---
+
 
 **Inhalt**
 1. Überblick & Designprinzip

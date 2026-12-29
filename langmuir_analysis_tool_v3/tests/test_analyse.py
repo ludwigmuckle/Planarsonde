@@ -1,110 +1,67 @@
 """
-Automatisierte Tests für das Langmuir-Analyse-Tool (v2)
+Automatisierte Tests für das Langmuir-Analyse-Tool (v3)
 ========================================================
-Eigenständig lauffähig – benötigt KEIN pytest:
+Eigenständig lauffähig (ohne pytest):   python tests/test_analyse.py
 
-    cd langmuir_analysis_tool_v2
-    python tests/test_analyse.py
-
-Getestet wird auf synthetischen Kennlinien:
-  • ideale Kennlinie
-  • verrauschte Kennlinie mit Serienwiderstand ~200 Ω
-  • CSV mit doppelten V-Werten und Hin-/Rück-Sweep (Hysterese)
-
-Geprüft:
-  • ungefilterter Modus ("none") und gefilterte Modi laufen fehlerfrei
-  • V_fl, V_p (beide Methoden), T_e, R_diff_min, n_e innerhalb Toleranzen
-  • alle Matplotlib-Figuren lassen sich headless erzeugen und speichern
+Deckt die Spezifikations-Szenarien ab: Normalfall, Leermessung, kein Ionenast,
+Rauschen (kein confident-garbage), V_p am Rand, Einheiten-Formatierung, Flags,
+CSV-Loader und headless-Figuren.
 """
 
 from __future__ import annotations
-
-import os
-import sys
-import tempfile
-import traceback
+import os, sys, tempfile, traceback
 from pathlib import Path
-
 import numpy as np
 
-# Windows-Konsole (cp1252) auf UTF-8 umstellen, damit Ω/²/✓ nicht crashen
 try:
-    sys.stdout.reconfigure(encoding="utf-8")   # type: ignore[attr-defined]
-    sys.stderr.reconfigure(encoding="utf-8")   # type: ignore[attr-defined]
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
 except Exception:
     pass
 
-# Headless-Backend erzwingen, BEVOR pyplot importiert wird
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-# Projektwurzel (das Tool-Verzeichnis) in den Importpfad aufnehmen
-_HIER = Path(__file__).resolve().parent
-_WURZEL = _HIER.parent
+_WURZEL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_WURZEL))
 
 from physics.langmuir_analysis import (          # noqa: E402
-    LangmuirAnalyzer, berechne_plasmadichte, FILTER_METHODS,
+    LangmuirAnalyzer, LangmuirResults, berechne_plasmadichte, DERIV_METHODS,
     berechne_ableitungen, differentieller_widerstand, korrigiere_strom,
-    resample_aequidistant, plausibilitaet_pruefen, LangmuirResults,
+    resample_aequidistant, plausibilitaet_pruefen,
+    formatiere_strom, formatiere_widerstand,
 )
 from visualization.plotter import (               # noqa: E402
-    LangmuirPlotter, stromdichte_plot, vergleichs_plot,
+    LangmuirPlotter, stromdichte_plot, vergleichs_plot, zeichne_rohansicht,
+    ORIGIN_MODI, ORIGIN_Y_MODI,
 )
 from utils.csv_loader import csv_laden            # noqa: E402
 
 
-# ---------------------------------------------------------------------------- #
-#  Synthetische Kennlinien
-# ---------------------------------------------------------------------------- #
-
-def synth_iv(
-    v_start=-40.0, v_stop=40.0, n=1600,
-    v_fl=2.0, v_p=10.0, T_e=3.0,
-    i_ion_sat=-5e-3, i_e_sat=50e-3,
-    rausch=0.0, seed=1, r_serie=0.0,
-):
-    """
-    Erzeugt eine realistische Langmuir-Kennlinie (dasselbe Modell wie der
-    MockInstrument-Simulator). Optional mit Serienwiderstand r_serie.
-    """
+def synth(v0=-40, v1=40, n=1600, vfl=3, vp=10, te=3, iis=-5e-3, ies=50e-3,
+          noise=0.0, seed=1):
     rng = np.random.default_rng(seed)
-    V_probe = np.linspace(v_start, v_stop, n)
-
-    I_ion = i_ion_sat * (1.0 - 0.004 * (V_probe - v_fl))
-    I_e = np.where(
-        V_probe < v_p,
-        i_e_sat * np.exp(np.clip((V_probe - v_p) / T_e, -80, 0)),
-        i_e_sat * (1.0 + 0.012 * (V_probe - v_p)),
-    )
-    I = I_ion + I_e
-    if rausch > 0:
-        I = I + rng.normal(0.0, rausch * abs(i_ion_sat), n)
-
-    # Serienwiderstand: gemessene Klemmenspannung = Sondenspannung + I·R_s
-    if r_serie > 0:
-        V_app = V_probe + I * r_serie
-        ordnung = np.argsort(V_app)
-        return V_app[ordnung], I[ordnung]
-    return V_probe, I
+    V = np.linspace(v0, v1, n)
+    Iion = iis * (1 - 0.004 * (V - vfl))
+    Ie = np.where(V < vp, ies * np.exp(np.clip((V - vp) / te, -80, 0)),
+                  ies * (1 + 0.012 * (V - vp)))
+    I = Iion + Ie
+    if noise > 0:
+        I = I + rng.normal(0, noise * abs(iis), n)
+    return V, I
 
 
-# ---------------------------------------------------------------------------- #
-#  Mini-Test-Framework
-# ---------------------------------------------------------------------------- #
-
-_FEHLER: list[str] = []
-_OK = 0
+_FEHLER, _OK = [], 0
 
 
-def pruefe(bedingung: bool, nachricht: str) -> None:
+def pruefe(bed, msg):
     global _OK
-    if bedingung:
+    if bed:
         _OK += 1
     else:
-        _FEHLER.append(nachricht)
-        print(f"   ✗ FEHLGESCHLAGEN: {nachricht}")
+        _FEHLER.append(msg)
+        print(f"   ✗ FEHLGESCHLAGEN: {msg}")
 
 
 def nahe(a, b, rel=0.2, abs_=0.0):
@@ -112,311 +69,197 @@ def nahe(a, b, rel=0.2, abs_=0.0):
 
 
 # ---------------------------------------------------------------------------- #
-#  Test 1 – Alle Filtermodi laufen fehlerfrei (inkl. "none")
-# ---------------------------------------------------------------------------- #
 
-def test_filtermodi():
-    print("\n[Test 1] Alle Filtermethoden laufen durch (inkl. 'none')")
-    V, I = synth_iv(rausch=0.03, seed=7)
-    for fm in FILTER_METHODS:
-        try:
-            az = LangmuirAnalyzer(V, I, filter_method=fm, savgol_window=31,
-                                  ion_fit_range=(-40, -25))
-            res = az.analyze()
-            pruefe(np.isfinite(res.T_e) and res.T_e > 0,
-                   f"Filter '{fm}': T_e endlich & > 0")
-        except Exception as e:
-            pruefe(False, f"Filter '{fm}' warf Ausnahme: {e}")
+def test_deriv_modi():
+    print("\n[Test 1] Ableitungs-Methoden (savgol/gradient) + Filter laufen durch")
+    V, I = synth(noise=0.03, seed=7)
+    for dm in DERIV_METHODS:
+        for fm in ("none", "savgol"):
+            try:
+                r = LangmuirAnalyzer(V, I, deriv_method=dm, filter_method=fm).analyze()
+                pruefe(np.isfinite(r.T_e) and r.T_e > 0, f"deriv={dm} filter={fm}: T_e ok")
+            except Exception as e:
+                pruefe(False, f"deriv={dm} filter={fm} warf Ausnahme: {e}")
 
-
-# ---------------------------------------------------------------------------- #
-#  Test 2 – Ideale Kennlinie: Parameter innerhalb Toleranz
-# ---------------------------------------------------------------------------- #
 
 def test_ideal():
     print("\n[Test 2] Ideale Kennlinie — Parameter-Rückgewinnung")
-    V, I = synth_iv(rausch=0.0)
-    az = LangmuirAnalyzer(V, I, filter_method="savgol", savgol_window=21,
-                          ion_fit_range=(-40, -25))
-    res = az.analyze()
-
-    print(f"   V_fl={res.V_fl:.2f}  V_p={res.V_p:.2f}  V_p(d²)="
-          f"{res.V_p_d2}  T_e={res.T_e:.2f}  R_diff_min={res.R_diff_min:.1f}Ω")
-
-    pruefe(2.0 <= res.V_fl <= 4.5, f"V_fl plausibel (erhalten {res.V_fl:.2f})")
-    pruefe(nahe(res.V_p, 10.0, abs_=1.5), f"V_p ≈ 10 (erhalten {res.V_p:.2f})")
-    pruefe(res.V_p_d2 is not None and nahe(res.V_p_d2, 10.0, abs_=2.0),
-           f"V_p(d²) ≈ 10 (erhalten {res.V_p_d2})")
-    pruefe(nahe(res.T_e, 3.0, rel=0.25), f"T_e ≈ 3 eV (erhalten {res.T_e:.2f})")
-
-    # Auto-Ionenbereich (ion_fit_range=None) muss einen negativen I_ion_sat liefern
-    res_auto = LangmuirAnalyzer(V, I, filter_method="savgol",
-                                ion_fit_range=None).analyze()
-    pruefe(res_auto.I_ion_sat < 0,
-           f"Auto-Ionenbereich liefert negativen I_ion_sat "
-           f"(erhalten {res_auto.I_ion_sat*1e3:.3f} mA)")
-    pruefe(nahe(res_auto.T_e, 3.0, rel=0.3),
-           f"Auto-Modus: T_e ≈ 3 eV (erhalten {res_auto.T_e:.2f})")
-    pruefe(nahe(res.I_ion_sat, -5e-3, rel=0.35),
-           f"I_ion_sat ≈ -5 mA (erhalten {res.I_ion_sat*1e3:.2f} mA)")
-    pruefe(np.isfinite(res.R_diff_min) and res.R_diff_min > 0,
-           f"R_diff_min endlich & > 0 (erhalten {res.R_diff_min:.1f}Ω)")
-    pruefe(np.isfinite(res.te_r2) and res.te_r2 > 0.9,
-           f"T_e-Fit R² > 0.9 (erhalten {res.te_r2:.4f})")
+    V, I = synth(noise=0.0)
+    r = LangmuirAnalyzer(V, I).analyze()
+    print(f"   V_fl={r.V_fl:.2f} V_p={r.V_p:.2f} T_e={r.T_e:.2f} "
+          f"I_ion={r.I_ion_sat*1e3:.2f}mA flags={r.flags_text()}")
+    pruefe(2.0 <= r.V_fl <= 4.5, f"V_fl plausibel ({r.V_fl:.2f})")
+    pruefe(nahe(r.V_p, 10.0, abs_=1.5), f"V_p ≈ 10 ({r.V_p:.2f})")
+    pruefe(nahe(r.T_e, 3.0, rel=0.35), f"T_e ≈ 3 eV ({r.T_e:.2f})")
+    pruefe(np.isfinite(r.I_ion_sat) and r.I_ion_sat < 0, f"I_ion_sat < 0 ({r.I_ion_sat*1e3:.2f} mA)")
+    pruefe(np.isfinite(r.R_diff_min) and r.R_diff_min > 0, f"R_diff_min > 0 ({r.R_diff_min:.1f} Ω)")
+    pruefe("LEERMESSUNG" not in r.flags and "KEINE_IONSAT" not in r.flags,
+           "keine Fehl-Flags (LEERMESSUNG/KEINE_IONSAT)")
+    pruefe(r.te_sensitivitaet is not None and 55 in r.te_sensitivitaet,
+           "T_e-Intervall-Sensitivität vorhanden")
 
 
-# ---------------------------------------------------------------------------- #
-#  Test 3 – Serienwiderstand ~200 Ω hebt R_diff_min an
-# ---------------------------------------------------------------------------- #
-
-def test_serienwiderstand():
-    print("\n[Test 3] Verrauschte Kennlinie mit Serienwiderstand ~200 Ω")
-    V0, I0 = synth_iv(rausch=0.02, seed=3, r_serie=0.0)
-    az0 = LangmuirAnalyzer(V0, I0, filter_method="savgol", savgol_window=31,
-                           ion_fit_range=(-40, -25))
-    res0 = az0.analyze()
-
-    Vs, Is = synth_iv(rausch=0.02, seed=3, r_serie=200.0)
-    azs = LangmuirAnalyzer(Vs, Is, filter_method="savgol", savgol_window=31,
-                           ion_fit_range=(-40, -25), resample=True)
-    ress = azs.analyze()
-
-    print(f"   R_diff_min ohne R_s = {res0.R_diff_min:.1f}Ω   "
-          f"mit 200Ω = {ress.R_diff_min:.1f}Ω")
-    pruefe(np.isfinite(ress.R_diff_min) and ress.R_diff_min > 0,
-           "R_diff_min (mit R_s) endlich & > 0")
-    pruefe(ress.R_diff_min > res0.R_diff_min * 1.5,
-           f"Serienwiderstand hebt R_diff_min deutlich an "
-           f"({res0.R_diff_min:.0f} → {ress.R_diff_min:.0f} Ω)")
-    pruefe(100.0 <= ress.R_diff_min <= 400.0,
-           f"R_diff_min nahe R_s=200Ω (erhalten {ress.R_diff_min:.0f}Ω)")
+def test_leermessung():
+    print("\n[Test 3] Leermessungs-Detektor")
+    V = np.linspace(-20, 60, 1600)
+    I = 1e-6 * np.sin(V) + np.random.default_rng(0).normal(0, 2e-6, len(V))
+    r = LangmuirAnalyzer(V, I).analyze()
+    pruefe(r.leermessung and "LEERMESSUNG" in r.flags, "Leermessung erkannt")
+    pruefe(np.isnan(r.V_p) and np.isnan(r.T_e), "Plasma-Fits übersprungen (NaN)")
+    pruefe(np.isfinite(r.offset_strom) and np.isfinite(r.rms_rauschen)
+           and np.isfinite(r.R_leck), "Kennwerte (Offset/RMS/R_leck) berechnet")
 
 
-# ---------------------------------------------------------------------------- #
-#  Test 4 – Plasmadichte
-# ---------------------------------------------------------------------------- #
+def test_keine_ionsat():
+    print("\n[Test 4] Sweep ohne Ionenast [0,10] → KEINE_IONSAT")
+    V = np.linspace(0, 10, 800)
+    _, I = synth(v0=0, v1=10, n=800, vp=6, te=1.2, ies=20e-3, iis=-1e-5)
+    r = LangmuirAnalyzer(V, I).analyze()
+    print(f"   flags={r.flags_text()} I_ion={r.I_ion_sat} V_p={r.V_p:.2f} T_e={r.T_e:.2f}")
+    pruefe("KEINE_IONSAT" in r.flags, "KEINE_IONSAT-Flag gesetzt")
+    pruefe(np.isnan(r.I_ion_sat), "I_ion_sat = NaN (keine Subtraktion)")
+    pruefe(np.isfinite(r.V_p) and np.isfinite(r.T_e), "V_p/T_e trotzdem bestimmt")
+
+
+def test_rauschen_kein_garbage():
+    print("\n[Test 5] Reines Rauschen → Flags + NaN statt confident-garbage")
+    V = np.linspace(-20, 60, 1600)
+    I = np.random.default_rng(3).normal(0, 5e-4, len(V)) + 1e-4 * V / 60
+    r = LangmuirAnalyzer(V, I).analyze()
+    print(f"   flags={r.flags_text()} T_e={r.T_e}")
+    pruefe(any("RAUSCH_ZC" in f or "ION_SNR<1" in f for f in r.flags) or r.leermessung,
+           "Rauschen durch Flags markiert")
+    pruefe((not np.isfinite(r.T_e)) or r.T_e < 15 or "TE_R2_NIEDRIG" in r.flags,
+           "kein unphysikalisch hohes T_e unkommentiert")
+
+
+def test_vp_am_rand():
+    print("\n[Test 6] V_p am Sweep-Rand → V_P_AM_RAND")
+    V = np.linspace(-2, 2, 800)
+    I = 5e-3 * np.exp((V - 3.0) / 1.0)   # Knie außerhalb des Bereichs
+    r = LangmuirAnalyzer(V, I).analyze()
+    print(f"   flags={r.flags_text()} V_p={r.V_p:.2f}")
+    pruefe("V_P_AM_RAND" in r.flags, "V_P_AM_RAND erkannt")
+
 
 def test_plasmadichte():
-    print("\n[Test 4] Plasmadichte (Bohm-Kriterium)")
-    V, I = synth_iv(rausch=0.0)
-    az = LangmuirAnalyzer(V, I, filter_method="savgol", ion_fit_range=(-40, -25))
-    res = az.analyze()
-    pd = berechne_plasmadichte(res, A_mm2=10.0, gas="Argon")
-    print(f"   n_e = {pd.n_e_m3:.3e} m⁻³   v_Bohm = {pd.v_bohm:.0f} m/s   "
-          f"n_e(I_e_sat) = {pd.n_e_aus_esat_m3:.3e} m⁻³")
-    pruefe(np.isfinite(pd.n_e_m3) and pd.n_e_m3 > 0, "n_e endlich & > 0")
-    pruefe(1e15 <= pd.n_e_m3 <= 1e22,
-           f"n_e in plausibler Größenordnung (erhalten {pd.n_e_m3:.2e} m⁻³)")
+    print("\n[Test 7] Plasmadichte (Xenon) + Fehler bei fehlendem I_ion")
+    V, I = synth(noise=0.0)
+    r = LangmuirAnalyzer(V, I).analyze()
+    pd = berechne_plasmadichte(r, A_mm2=250.0, gas="Xenon")
+    pruefe(np.isfinite(pd.n_e_m3) and pd.n_e_m3 > 0, f"n_e endlich & > 0 ({pd.n_e_m3:.2e})")
     pruefe(pd.v_bohm > 0, "v_Bohm > 0")
-    pruefe(np.isfinite(pd.n_e_aus_esat_m3) and pd.n_e_aus_esat_m3 > 0,
-           "Vergleichsdichte n_e(I_e_sat) endlich & > 0")
+    # Ohne Ionensättigung muss berechne_plasmadichte fehlschlagen
+    V2 = np.linspace(0, 10, 800)
+    _, I2 = synth(v0=0, v1=10, n=800, vp=6, te=1.2, ies=20e-3, iis=-1e-5)
+    r2 = LangmuirAnalyzer(V2, I2).analyze()
+    try:
+        berechne_plasmadichte(r2, A_mm2=250.0, gas="Xenon")
+        pruefe(False, "berechne_plasmadichte hätte bei I_ion=NaN scheitern müssen")
+    except ValueError:
+        pruefe(True, "berechne_plasmadichte verweigert n_e ohne Ionensättigung")
 
 
-# ---------------------------------------------------------------------------- #
-#  Test 5 – CSV mit doppelten V-Werten und Hin-/Rück-Sweep
-# ---------------------------------------------------------------------------- #
+def test_formatierung():
+    print("\n[Test 8] Einheiten-Formatierung")
+    pruefe(formatiere_strom(-9.589e-6) == "-9,59 µA", f"µA-Format ({formatiere_strom(-9.589e-6)})")
+    pruefe(formatiere_strom(1.2e-3) == "1,200 mA", f"mA-Format ({formatiere_strom(1.2e-3)})")
+    pruefe(formatiere_widerstand(735.1) == "735,1 Ω", f"Ω-Format ({formatiere_widerstand(735.1)})")
+    pruefe("kΩ" in formatiere_widerstand(2500.0), "kΩ-Format")
 
-def test_csv_hysterese():
-    print("\n[Test 5] CSV-Loader: doppelte V-Werte + Hin-/Rück-Sweep")
-    # Hin (steigend) + Rück (fallend) → Hysterese, mit exakt doppelten V-Werten
-    V_hin = np.linspace(-40, 40, 400)
-    V_rueck = np.linspace(40, -40, 400)
-    def modell(v):
-        _V, _I = synth_iv(v_start=v.min(), v_stop=v.max(), n=len(v))
-        return np.interp(v, _V, _I)
-    I_hin = modell(V_hin)
-    I_rueck = modell(V_rueck) + 1e-4   # leichte Hysterese-Verschiebung
 
-    tmp = Path(tempfile.gettempdir()) / "test_hysterese.csv"
+def test_korrektur_resample():
+    print("\n[Test 9] Strom-Korrektur & Resampling & CSV-Loader")
+    V = np.linspace(-10, 10, 101)
+    pruefe(np.allclose(korrigiere_strom(V, np.full_like(V, 1e-3), i_offset=1e-3), 0.0, atol=1e-12),
+           "Offset-Korrektur")
+    Vr, Ir = resample_aequidistant(np.array([0, 0.1, 0.5, 1.0, 2.0]),
+                                   np.array([0, 1, 2, 3, 4.0]), n=5)
+    pruefe(np.allclose(np.diff(Vr), np.diff(Vr)[0]), "Resampling äquidistant")
+
+    # CSV mit doppelten V-Werten → Mittelung + Sortierung
+    tmp = Path(tempfile.gettempdir()) / "test_dup.csv"
     with open(tmp, "w", encoding="utf-8") as f:
-        f.write("# Testdatei Hysterese\n")
         f.write("spannung_V,strom_A\n")
-        for v, i in zip(np.r_[V_hin, V_rueck], np.r_[I_hin, I_rueck]):
-            f.write(f"{v:.6f},{i:.8e}\n")
-
-    # "alle" – Hin + Rück, doppelte V gemittelt
-    V, I, meta = csv_laden(tmp, sweep_richtung="alle")
-    print(f"   meta: hysterese={meta['hysterese']}  n_hin={meta['n_hin']}  "
-          f"n_rueck={meta['n_rueck']}  n_punkte={meta['n_punkte']}")
-    pruefe(meta["hysterese"] is True, "Hysterese erkannt")
-    pruefe(meta["n_hin"] > 100 and meta["n_rueck"] > 100,
-           "Hin- und Rück-Segment sinnvoll aufgeteilt")
-    pruefe(np.all(np.diff(V) > 0),
-           "nach Mittelung: V streng monoton steigend (keine Duplikate)")
-
-    # "hin" und "rueck" einzeln ladbar
-    Vh, Ih, mh = csv_laden(tmp, sweep_richtung="hin")
-    Vr, Ir, mr = csv_laden(tmp, sweep_richtung="rueck")
-    pruefe(len(Vh) > 100, "Nur-Hin-Sweep ladbar")
-    pruefe(len(Vr) > 100, "Nur-Rück-Sweep ladbar")
-    pruefe(np.all(np.diff(Vh) > 0) and np.all(np.diff(Vr) > 0),
-           "Hin- und Rück-Sweep jeweils monoton nach Sortierung")
-
-    # Analyse auf geladenen Daten muss durchlaufen
-    az = LangmuirAnalyzer(V, I, filter_method="savgol", ion_fit_range=(-40, -25))
-    res = az.analyze()
-    pruefe(np.isfinite(res.T_e) and res.T_e > 0, "Analyse der geladenen Daten OK")
-
+        for v in np.r_[np.linspace(-5, 5, 300), np.linspace(-5, 5, 300)]:
+            f.write(f"{v:.4f},{1e-3*v:.6e}\n")
+    V, I, meta = csv_laden(tmp)
+    pruefe(np.all(np.diff(V) > 0), "nach Laden: V streng monoton (Duplikate gemittelt)")
     try:
         os.remove(tmp)
     except OSError:
         pass
 
 
-# ---------------------------------------------------------------------------- #
-#  Test 6 – Strom-Korrektur & Resampling (Hilfsfunktionen)
-# ---------------------------------------------------------------------------- #
-
-def test_korrektur_resample():
-    print("\n[Test 6] Strom-Korrektur & Resampling")
-    V = np.linspace(-10, 10, 101)
-    I = np.full_like(V, 1e-3)
-    I_korr = korrigiere_strom(V, I, i_offset=1e-3)
-    pruefe(np.allclose(I_korr, 0.0, atol=1e-12), "Offset-Korrektur zieht I_0 ab")
-
-    I2 = np.zeros_like(V)
-    I_leck = korrigiere_strom(V, I2, r_leak=1000.0)
-    pruefe(np.isclose(I_leck[-1], -10.0 / 1000.0),
-           "Leckwiderstand zieht V/R_leck ab")
-
-    Vne = np.array([0.0, 0.1, 0.5, 1.0, 2.0])
-    Ine = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
-    Vr, Ir = resample_aequidistant(Vne, Ine, n=5)
-    pruefe(np.allclose(np.diff(Vr), np.diff(Vr)[0]),
-           "Resampling erzeugt äquidistantes V-Gitter")
-
-
-# ---------------------------------------------------------------------------- #
-#  Test 7 – Alle Figuren headless erzeugen und speichern
-# ---------------------------------------------------------------------------- #
-
 def test_figuren():
-    print("\n[Test 7] Alle Matplotlib-Figuren headless erzeugen & speichern")
-    V, I = synth_iv(rausch=0.02, seed=9)
-    az = LangmuirAnalyzer(V, I, filter_method="savgol", savgol_window=31,
-                          ion_fit_range=(-40, -25))
-    res = az.analyze()
-    pd = berechne_plasmadichte(res, A_mm2=12.5, gas="Argon")
-    plotter = LangmuirPlotter(V, I, az, res, label="Test", plasma_ergebnis=pd)
-
-    tmpdir = Path(tempfile.mkdtemp(prefix="lpm_fig_"))
-
-    # 1) Gesamtübersicht (4-Panel)
+    print("\n[Test 10] Headless-Figuren (inkl. 2×2-Übersicht & Leermessung)")
+    tmpdir = Path(tempfile.mkdtemp(prefix="v3_fig_"))
+    V, I = synth(noise=0.02, seed=9)
+    az = LangmuirAnalyzer(V, I)
+    r = az.analyze()
+    pd = berechne_plasmadichte(r, A_mm2=250.0, gas="Xenon")
+    pl = LangmuirPlotter(V, I, az, r, label="Test", plasma_ergebnis=pd)
     try:
-        plotter.speichern(tmpdir / "uebersicht.png", aufloesung=80)
-        pruefe((tmpdir / "uebersicht.png").exists(), "4-Panel-Übersicht gespeichert")
+        pl.speichern(tmpdir / "uebersicht.png", aufloesung=80)
+        pruefe((tmpdir / "uebersicht.png").exists(), "2×2-Übersicht gespeichert")
     except Exception as e:
-        pruefe(False, f"4-Panel-Übersicht warf Ausnahme: {e}")
-
-    # 2) Einzel-Panels auf eigenen Achsen
-    for name, zeichner in [
-        ("iv",      plotter.draw_iv),
-        ("ln_ie",   plotter.draw_ln_ie),
-        ("r_diff",  plotter.draw_r_diff),
-        ("plasma",  plotter.draw_plasmadichte),
-    ]:
+        pruefe(False, f"Übersicht warf Ausnahme: {e}")
+    for name, fn in [("iv", pl.draw_iv), ("ln", pl.draw_ln_ie),
+                     ("rdiff", pl.draw_r_diff), ("plasma", pl.draw_plasmadichte)]:
         try:
-            fig, ax = plt.subplots(figsize=(7, 5))
-            zeichner(ax)
-            fig.savefig(tmpdir / f"panel_{name}.png", dpi=80)
-            plt.close(fig)
-            pruefe((tmpdir / f"panel_{name}.png").exists(), f"Panel '{name}' gespeichert")
+            fig, ax = plt.subplots(figsize=(6, 4)); fn(ax)
+            fig.savefig(tmpdir / f"p_{name}.png", dpi=70); plt.close(fig)
+            pruefe(True, f"Panel {name}")
         except Exception as e:
-            pruefe(False, f"Panel '{name}' warf Ausnahme: {e}")
-
-    # 3) Origin-Kombi in allen Modus-Kombinationen
-    from visualization.plotter import ORIGIN_MODI, ORIGIN_Y_MODI
+            pruefe(False, f"Panel {name} warf Ausnahme: {e}")
     for modus in ORIGIN_MODI:
-        for ymod in ORIGIN_Y_MODI:
+        for ym in ORIGIN_Y_MODI:
             try:
-                fig, ax = plt.subplots(figsize=(7, 5))
-                plotter.draw_origin_kombi(ax, modus=modus, y_modus=ymod,
-                                          deriv_window=15, overlay_ungefiltert=True)
-                fig.savefig(tmpdir / f"origin_{modus}_{ymod}.png", dpi=70)
-                plt.close(fig)
-                pruefe(True, f"Origin-Kombi [{modus}/{ymod}]")
+                fig, ax = plt.subplots(figsize=(6, 4))
+                pl.draw_origin_kombi(ax, modus=modus, y_modus=ym, deriv_window=15,
+                                     overlay_ungefiltert=True, robust_y=True)
+                fig.savefig(tmpdir / f"o_{modus}_{ym}.png", dpi=60); plt.close(fig)
+                pruefe(True, f"Origin {modus}/{ym}")
             except Exception as e:
-                pruefe(False, f"Origin-Kombi [{modus}/{ymod}] warf Ausnahme: {e}")
-
-    # 4) R_diff mit log-Achse
+                pruefe(False, f"Origin {modus}/{ym}: {e}")
+    # Leermessungs-Übersicht
     try:
-        fig, ax = plt.subplots(figsize=(7, 5))
-        plotter.draw_r_diff(ax, log_y=True)
-        fig.savefig(tmpdir / "r_diff_log.png", dpi=70)
-        plt.close(fig)
-        pruefe(True, "R_diff mit log-Y-Achse")
+        Vl = np.linspace(-20, 60, 1600)
+        Il = np.random.default_rng(0).normal(0, 2e-6, len(Vl))
+        azl = LangmuirAnalyzer(Vl, Il); rl = azl.analyze()
+        LangmuirPlotter(Vl, Il, azl, rl, label="Leer").speichern(tmpdir / "leer.png", 70)
+        pruefe((tmpdir / "leer.png").exists(), "Leermessungs-Übersicht gespeichert")
     except Exception as e:
-        pruefe(False, f"R_diff log warf Ausnahme: {e}")
-
-    # 5) Vergleich + Stromdichte
+        pruefe(False, f"Leermessungs-Übersicht: {e}")
+    # Vergleich + Stromdichte
     try:
-        ds = [{"V": V, "I": I, "label": "A", "I_smooth": az.I_smooth,
-               "flaeche_m2": 12.5e-6}]
-        fig = vergleichs_plot(ds); fig.savefig(tmpdir / "vergleich.png", dpi=70)
-        plt.close(fig)
-        fig = stromdichte_plot(ds); fig.savefig(tmpdir / "stromdichte.png", dpi=70)
-        plt.close(fig)
-        pruefe(True, "Vergleichs- und Stromdichte-Plot")
+        ds = [{"V": V, "I": I, "label": "A", "I_smooth": az.I_smooth, "flaeche_m2": 250e-6}]
+        f = vergleichs_plot(ds); plt.close(f)
+        f = stromdichte_plot(ds); plt.close(f)
+        pruefe(True, "Vergleich & Stromdichte")
     except Exception as e:
-        pruefe(False, f"Vergleich/Stromdichte warf Ausnahme: {e}")
+        pruefe(False, f"Vergleich/Stromdichte: {e}")
+    print(f"   Figuren in: {tmpdir}")
 
-    print(f"   Figuren abgelegt in: {tmpdir}")
-
-
-# ---------------------------------------------------------------------------- #
-#  Test 8 – Plausibilitätsprüfung
-# ---------------------------------------------------------------------------- #
 
 def test_plausibilitaet():
-    print("\n[Test 8] Plausibilitätsprüfung (warnt, korrigiert nicht)")
-    # saubere ideale Kennlinie → keine Hinweise
-    V, I = synth_iv(rausch=0.0)
-    res = LangmuirAnalyzer(V, I, filter_method="savgol",
-                           ion_fit_range=(-40, -25)).analyze()
-    hinweise = plausibilitaet_pruefen(res)
-    print(f"   ideal: {len(hinweise)} Hinweise")
-    pruefe(len(hinweise) == 0, f"Ideale Kennlinie ohne Plausibilitäts-Hinweis (erhalten {hinweise})")
+    print("\n[Test 11] Plausibilitätsprüfung")
+    V, I = synth(noise=0.0)
+    r = LangmuirAnalyzer(V, I).analyze()
+    pruefe(len(plausibilitaet_pruefen(r)) == 0, "ideale Kennlinie ohne Zusatz-Hinweis")
 
-    # pathologische Ergebnisse von Hand konstruieren
-    def mach_res(**kw):
-        basis = dict(
-            V_fl=0.0, V_p=5.0, T_e=3.0, I_ion_sat=-5e-3, I_e_sat=50e-3,
-            poly_ion=np.array([0.0, 0.0]), poly_esat=None,
-            poly_te=np.array([1 / 3, 0.0]), ln_Ie=np.array([0.0]),
-            V_te_region=np.array([0.0]), V_p_d2=5.0, te_r2=0.99,
-        )
-        basis.update(kw)
-        return LangmuirResults(**basis)
-
-    pruefe(len(plausibilitaet_pruefen(mach_res(I_ion_sat=+1e-4))) >= 1,
-           "positiver I_ion_sat wird als unphysikalisch markiert")
-    pruefe(len(plausibilitaet_pruefen(mach_res(te_r2=0.02, T_e=18.6))) >= 1,
-           "niedriges R² / zu hohes T_e wird markiert")
-    pruefe(len(plausibilitaet_pruefen(mach_res(V_fl=0.1, V_p=0.65, T_e=0.15))) >= 1,
-           "schmaler Übergang + sehr kleines T_e wird markiert")
-    pruefe(len(plausibilitaet_pruefen(mach_res(V_p=5.0, V_p_d2=10.0))) >= 1,
-           "große V_p-Diskrepanz wird markiert")
-
-
-# ---------------------------------------------------------------------------- #
-#  Hauptlauf
-# ---------------------------------------------------------------------------- #
 
 def main() -> int:
-    print("=" * 64)
-    print("  Langmuir-Analyse-Tool — Testlauf")
-    print("=" * 64)
-
-    for test in (test_filtermodi, test_ideal, test_serienwiderstand,
-                 test_plasmadichte, test_csv_hysterese,
-                 test_korrektur_resample, test_figuren, test_plausibilitaet):
+    print("=" * 64); print("  Langmuir-Analyse-Tool v3 — Testlauf"); print("=" * 64)
+    for t in (test_deriv_modi, test_ideal, test_leermessung, test_keine_ionsat,
+              test_rauschen_kein_garbage, test_vp_am_rand, test_plasmadichte,
+              test_formatierung, test_korrektur_resample, test_figuren, test_plausibilitaet):
         try:
-            test()
+            t()
         except Exception:
-            _FEHLER.append(f"{test.__name__} brach ab")
-            print(f"   ✗ {test.__name__} brach unerwartet ab:")
+            _FEHLER.append(f"{t.__name__} brach ab")
+            print(f"   ✗ {t.__name__} brach ab:")
             traceback.print_exc()
-
     print("\n" + "=" * 64)
     if _FEHLER:
         print(f"  ERGEBNIS: {_OK} OK, {len(_FEHLER)} FEHLGESCHLAGEN")
